@@ -96,12 +96,12 @@ def test_chat_requests_final_content_without_reasoning(monkeypatch):
         captured.update(kwargs)
         return FakeResp(_sse(["OK"]))
 
-    monkeypatch.setattr("whisperflow_local.llm.requests.post", fake_post)
     backend = VLLMBackend(
         "https://example.ngrok-free.dev/v1", "DeepSeek-V4-Flash-0731",
         api_key="unit-test-key",  # pragma: allowlist secret
     )
 
+    monkeypatch.setattr(backend._http, "post", fake_post)
     assert backend._chat("Be concise", "Reply OK") == "OK"
     assert captured["url"].endswith("/v1/chat/completions")
     assert captured["json"]["chat_template_kwargs"] == {
@@ -124,8 +124,8 @@ def test_reasoning_effort_omitted_when_blank(monkeypatch):
         captured.update(kwargs)
         return FakeResp(_sse(["OK"]))
 
-    monkeypatch.setattr("whisperflow_local.llm.requests.post", fake_post)
     backend = VLLMBackend("http://x/v1", "m", reasoning_effort="")
+    monkeypatch.setattr(backend._http, "post", fake_post)
     backend._chat("s", "u")
     assert "reasoning_effort" not in captured["json"]
 
@@ -147,3 +147,50 @@ def test_profile_without_a_prompt_bypasses_network():
     # format_text short-circuits — safe even with no server.
     b = VLLMBackend("http://127.0.0.1:1/v1", "m", connect_timeout=0.5)
     assert b.format_text("keep as is", "Verbatim") == "keep as is"
+
+
+def test_utf8_stream_without_explicit_charset():
+    import requests
+    response = requests.Response()
+    response.encoding = "ISO-8859-1"
+    response._content = 'data: {"choices":[{"delta":{"content":"聽日開會"}}]}\n\ndata: [DONE]\n\n'.encode()
+    response._content_consumed = True
+    assert VLLMBackend("http://localhost/v1", "chat")._read_stream(response) == "聽日開會"
+
+
+@pytest.mark.parametrize("tail", [[], ["data: malformed", "data: [DONE]"],
+                                  ['data: {"choices":[{"finish_reason":"length"}]}', "data: [DONE]"],
+                                  ['data: {"choices":[{"finish_reason":"content_filter"}]}', "data: [DONE]"],
+                                  ['data: {"choices":[null]}', "data: [DONE]"],
+                                  ['data: {"choices":[{"delta":{"content":[1]}}]}', "data: [DONE]"],
+                                  ['data: {"error":"request failed"}', "data: [DONE]"]])
+def test_incomplete_or_invalid_stream_never_returns_partial_text(tail):
+    response = FakeResp(_sse(["partial"])[:-1] + tail)
+    with pytest.raises(LLMUnavailable):
+        VLLMBackend("http://localhost/v1", "test")._read_stream(response)
+    assert response.closed
+
+
+def test_stop_event_completes_stream_if_done_was_omitted():
+    response = FakeResp(_sse(["final"])[:-1] + ['data: {"choices":[{"finish_reason":"stop"}]}'])
+    assert VLLMBackend("http://localhost/v1", "test")._read_stream(response) == "final"
+
+
+def test_live_call_paths_pick_their_own_sampling(monkeypatch):
+    captured = []
+
+    def post(url, **kwargs):
+        assert kwargs["allow_redirects"] is False
+        captured.append(kwargs["json"])
+        return FakeResp(_sse(["{}"]))
+
+    backend = VLLMBackend("http://localhost/v1", "m")
+    monkeypatch.setattr(backend._http, "post", post)
+    backend.propose_cleanup("今日開會")
+    backend.plan_generation("Write a note")
+    backend.translate("聽日開會", "en")
+    backend.format_text("買兩個蘋果", "Structured")
+    backend.generate("Write a note")
+    assert [c["temperature"] for c in captured] == [0, 0, 0.1, 0.2, 0.5]
+    assert all(c["chat_template_kwargs"]["enable_thinking"] is False for c in captured)
+    assert captured[0]["max_tokens"] < captured[-1]["max_tokens"]

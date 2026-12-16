@@ -6,9 +6,8 @@ in `BaseLLMBackend`; only the wire format differs:
 - `OllamaBackend` — the local Ollama `/api/chat` API (`qwen3.5:4b`). Kept as
   `LLMClient` (an alias) for backward compatibility with existing callers/tests.
 - `VLLMBackend` — a remote vLLM OpenAI-compatible server (`/v1/chat/completions`,
-  e.g. `Qwen3.8-Flash-Next-FP8`). It **streams** the response and gives up if no first
-  token arrives within a short TTFT deadline, so an asleep/overloaded remote
-  fails over fast while a legitimately long generation is never cut off.
+  e.g. `Qwen3.8-Flash-Next-FP8`). It streams the answer and applies
+  task-specific sampling and token budgets.
 
 `router.LLMRouter` supports a remote-only mode used by the app. The
 Ollama backend remains only for backward compatibility with older configs and
@@ -36,12 +35,14 @@ An explicit output-language selection uses a separate translation request;
 it never weakens the guard on same-language Verbatim cleanup.
 """
 import json
+import os
 import re
 import time
 
 import requests
 
 from .config import OUTPUT_LANGUAGES
+from .inference import generation_options
 
 THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
@@ -310,7 +311,7 @@ class BaseLLMBackend:
         self.timeout = timeout
 
     # --- wire format (backend-specific) ------------------------------------
-    def _chat(self, system: str, user: str, force_json: bool = False) -> str:
+    def _chat(self, system: str, user: str, force_json: bool = False, *, task="structured") -> str:
         raise NotImplementedError
 
     def ping(self) -> bool:
@@ -363,7 +364,7 @@ class BaseLLMBackend:
                 user = f"{text}\n\n（每個字嘅粵拼讀音，供你判斷同音字用）：{hint}"
         except Exception:
             pass
-        return parse_cleanup(self._chat(system, user, force_json=True))
+        return parse_cleanup(self._chat(system, user, force_json=True, task="cleanup"))
 
     def translate(self, text: str, language: str, profile: str = "Verbatim",
                   vocab: list = None) -> str:
@@ -385,7 +386,7 @@ class BaseLLMBackend:
             )
         if vocab:
             system += "\nPreferred spellings for names and terms: " + ", ".join(vocab)
-        out = self._chat(system, text)
+        out = self._chat(system, text, task="translate")
         if not out.strip():
             raise LLMUnavailable("The translation returned no text")
         return _output_script(out, language)
@@ -404,7 +405,7 @@ class BaseLLMBackend:
                 + ". Do not ask about output language or script. Ask any other "
                 "clarifying questions in the language of the user's request."
             )
-        return parse_clarify(self._chat(system, request, force_json=True))
+        return parse_clarify(self._chat(system, request, force_json=True, task="plan"))
 
     def generate(self, request: str, questions: list = None,
                  answers: list = None, vocab: list = None,
@@ -442,7 +443,7 @@ class BaseLLMBackend:
         if rule:
             system += "\n\n" + rule
             user += "\n\n" + rule
-        return _output_script(self._chat(system, user), output_language)
+        return _output_script(self._chat(system, user, task="write"), output_language)
 
 
 class OllamaBackend(BaseLLMBackend):
@@ -450,7 +451,7 @@ class OllamaBackend(BaseLLMBackend):
     reasoning; if the server rejects that flag we retry without it and strip
     any <think> block defensively."""
 
-    def _chat(self, system: str, user: str, force_json: bool = False) -> str:
+    def _chat(self, system: str, user: str, force_json: bool = False, *, task="structured") -> str:
         payload = {
             "model": self.model,
             "messages": [
@@ -503,21 +504,15 @@ LLMClient = OllamaBackend
 class VLLMBackend(BaseLLMBackend):
     """Remote vLLM OpenAI-compatible `/v1/chat/completions`, streamed.
 
-    The request uses `timeout=(connect_timeout, ttft_timeout)`: the connect
-    timeout catches an unreachable/asleep host; the read timeout is the
-    time-to-first-token deadline — if the server sends no first byte within it
-    (down / crashed / queued), requests raises and we surface LLMUnavailable so
-    the router falls back. Once tokens flow, `total_timeout` is a wall-clock
-    safety cap on a stream that never ends. Thinking is disabled via the vLLM
-    chat-template kwarg, reasoning deltas are excluded from the response, and
-    any leaked think block is stripped defensively.
+    The legacy ttft_timeout key limits socket read inactivity, including
+    the first byte. Check total elapsed time as stream events arrive.
     """
 
     def __init__(self, base_url: str, model: str,
                  connect_timeout: float = 1.0, ttft_timeout: float = 1.0,
                  total_timeout: float = 30.0, clock=time.monotonic,
                  api_key: str = "", reasoning_effort: str = "none",
-                 max_tokens: int = 1024):
+                 max_tokens: int = 4096, preset="auto", temperature=0.2, top_p=0.9, top_k=0):
         super().__init__(base_url, model, timeout=total_timeout)
         self.connect_timeout = connect_timeout
         self.ttft_timeout = ttft_timeout
@@ -526,6 +521,19 @@ class VLLMBackend(BaseLLMBackend):
         self.api_key = (api_key or "").strip()
         self.reasoning_effort = (reasoning_effort or "").strip()
         self.max_tokens = max_tokens
+        self.preset = preset
+        self.temperature, self.top_p, self.top_k = temperature, top_p, top_k
+        self._http = requests.Session()
+
+    @classmethod
+    def from_config(cls, config):
+        def get(key):
+            return config.get("vllm_" + key)
+        return cls(get("url"), get("model"),
+                   api_key=os.environ.get("WHISPERFLOW_VLLM_API_KEY") or get("api_key"),
+                   **{k: get(k) for k in ("connect_timeout", "ttft_timeout", "total_timeout",
+                                          "reasoning_effort", "max_tokens", "preset",
+                                          "temperature", "top_p", "top_k")})
 
     def _auth_headers(self) -> dict:
         headers = {
@@ -538,19 +546,22 @@ class VLLMBackend(BaseLLMBackend):
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
-    def _read_stream(self, resp) -> str:
+    def _read_stream(self, resp, start=None) -> str:
         """Accumulate the answer from an SSE stream until [DONE]. Enforces the
-        wall-clock total cap; ignores malformed lines.
+        elapsed cap between events. Refuse interrupted and truncated answers.
 
         Prefers `delta.content`. Some reasoning-model deployments (observed on
         DeepSeek-V4-Flash) ignore the non-thinking flags and stream the FINAL
         answer through the reasoning channel with `content` left empty; when no
         content arrives at all we fall back to the reasoning text so the backend
         isn't a silent no-op. `THINK_RE` in `_chat` strips any leaked block."""
-        start = self._clock()
+        start = self._clock() if start is None else start
+        completed = False
         content_parts = []
         reasoning_parts = []
         try:
+            # SSE is UTF-8 even when a gateway omits the charset.
+            resp.encoding = "utf-8"
             for line in resp.iter_lines(decode_unicode=True):
                 if self._clock() - start > self.total_timeout:
                     raise LLMUnavailable(
@@ -562,29 +573,47 @@ class VLLMBackend(BaseLLMBackend):
                     continue
                 data = line[len("data:"):].strip()
                 if data == "[DONE]":
+                    completed = True
                     break
                 try:
                     obj = json.loads(data)
-                except json.JSONDecodeError:
+                except json.JSONDecodeError as exc:
+                    if content_parts or reasoning_parts:
+                        raise LLMUnavailable("Malformed completion stream") from exc
                     continue
+                if not isinstance(obj, dict) or obj.get("error"):
+                    raise LLMUnavailable("Invalid completion stream")
                 choices = obj.get("choices") or []
                 if not choices:
                     continue
-                if choices[0].get("finish_reason") == "length":
+                if not isinstance(choices, list) or not isinstance(choices[0], dict):
+                    raise LLMUnavailable("Invalid completion event")
+                reason = choices[0].get("finish_reason")
+                if reason == "length":
                     raise LLMUnavailable("Output token limit reached; text is incomplete")
+                if reason == "stop":
+                    completed = True
+                elif reason:
+                    raise LLMUnavailable("Incomplete completion")
                 delta = choices[0].get("delta") or {}
+                if not isinstance(delta, dict):
+                    raise LLMUnavailable("Invalid completion delta")
                 piece = delta.get("content")
+                rpiece = delta.get("reasoning") or delta.get("reasoning_content")
+                if not all(item is None or isinstance(item, str) for item in (piece, rpiece)):
+                    raise LLMUnavailable("Invalid completion content")
                 if piece:
                     content_parts.append(piece)
-                rpiece = delta.get("reasoning") or delta.get("reasoning_content")
                 if rpiece:
                     reasoning_parts.append(rpiece)
         finally:
             resp.close()
+        if not completed:
+            raise LLMUnavailable("Completion stream ended early")
         content = "".join(content_parts)
         return content if content.strip() else "".join(reasoning_parts)
 
-    def _chat(self, system: str, user: str, force_json: bool = False) -> str:
+    def _chat(self, system: str, user: str, force_json: bool = False, *, task="structured") -> str:
         payload = {
             "model": self.model,
             "messages": [
@@ -592,8 +621,8 @@ class VLLMBackend(BaseLLMBackend):
                 {"role": "user", "content": user},
             ],
             "stream": True,
-            "max_tokens": self.max_tokens,
-            "temperature": 0 if force_json else 0.2,
+            **generation_options(task, user, self.max_tokens, self.preset,
+                                 self.temperature, self.top_p, self.top_k),
             # Disable thinking in chat templates that support this flag (Qwen3).
             "chat_template_kwargs": {"enable_thinking": False},
             # Deployments that ignore the flag above stream the final answer
@@ -610,21 +639,22 @@ class VLLMBackend(BaseLLMBackend):
         if force_json:
             payload["response_format"] = {"type": "json_object"}
         try:
-            resp = requests.post(
+            started = self._clock()
+            resp = self._http.post(
                 f"{self.base_url}/chat/completions",
                 json=payload, stream=True, allow_redirects=False,
                 headers=self._auth_headers(),
-                timeout=(self.connect_timeout, self.ttft_timeout),
+                timeout=(self.connect_timeout, min(self.ttft_timeout, self.total_timeout)),
             )
             if resp.status_code != 200:
                 resp.close()
                 raise LLMUnavailable(
-                    f"vLLM HTTP {resp.status_code} at {self.base_url}"
+                    f"vLLM HTTP {resp.status_code}"
                 )
-            content = self._read_stream(resp)
+            content = self._read_stream(resp, started)
         except requests.RequestException as exc:
             raise LLMUnavailable(
-                f"vLLM unreachable/slow at {self.base_url}: {exc.__class__.__name__}"
+                f"vLLM unreachable/slow: {exc.__class__.__name__}"
             ) from exc
         content = THINK_RE.sub("", content)
         return content.strip().strip('"').strip()

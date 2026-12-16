@@ -35,6 +35,6 @@ rm "$HOME/Library/LaunchAgents/com.whisperflow.model-tunnel.plist"
 ~~~
 
 The tunnel only forwards traffic. It does not install a model or change
-server settings. The client disables Qwen thinking and defaults to 1024 output
-tokens. The advanced editor can omit the reasoning-effort parameter for
+server settings. The client disables Qwen thinking and sets a task-specific
+output budget up to a default ceiling of 4,096 tokens. The advanced editor can omit the reasoning-effort parameter for
 servers that reject it.

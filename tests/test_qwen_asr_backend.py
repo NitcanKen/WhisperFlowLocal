@@ -102,3 +102,42 @@ def test_transcribe_connect_failure_raises_unavailable(tmp_path):
 def test_ping_false_when_down():
     b = RemoteQwenASRBackend("http://127.0.0.1:1/v1", "m", connect_timeout=0.5)
     assert b.ping() is False
+
+
+def test_decoder_prefix_is_removed_only_at_start():
+    backend = RemoteQwenASRBackend("http://localhost/v1", "speech")
+    for text, expected in [
+        ("language Cantonese<asr_text> 今日開會", "今日開會"),
+        ("Language English<asr_text>Hello", "Hello"),
+        ("Keep language Cantonese<asr_text> intact", "Keep language Cantonese<asr_text> intact"),
+    ]:
+        assert backend._parse_response(FakeResp({"text": text})) == expected
+    with pytest.raises(ASRUnavailable):
+        backend._parse_response(FakeResp({"text": []}))
+
+
+def test_cached_model_requires_all_assets(tmp_path, monkeypatch):
+    from whisperflow_local.asr import _cached_model
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(tmp_path))
+    folder = tmp_path / "iic" / "speech"
+    folder.mkdir(parents=True)
+    for name in ("configuration.json", "config.yaml", "model.pt", "am.mvn"):
+        (folder / name).touch()
+    assert _cached_model("speech", "download", "tokens.json") == "download"
+    (folder / "tokens.json").touch()
+    assert _cached_model("speech", "download", "tokens.json") == str(folder)
+
+
+def test_temperature_and_hints_reach_raw_transcription_request(monkeypatch):
+    captured = []
+    backend = RemoteQwenASRBackend("http://localhost/v1", "speech", temperature=0.0)
+
+    def post(url, **kwargs):
+        captured.append(kwargs)
+        return FakeResp({"text": "raw result"})
+
+    monkeypatch.setattr(backend._http, "post", post)
+    assert backend.transcribe_bytes(b"audio", "mixed", ["SwiftUI", "粵拼"]) == "raw result"
+    assert captured[0]["data"] == {"model": "speech", "response_format": "json",
+                                   "temperature": "0.0", "prompt": "SwiftUI, 粵拼"}
+    assert captured[0]["allow_redirects"] is False

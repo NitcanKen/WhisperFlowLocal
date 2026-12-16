@@ -1,15 +1,12 @@
-"""ASR engines: SenseVoiceSmall (funasr) and Qwen3-ASR (native hotword bias).
+"""Speech backends for the live remote-primary and local-only routes.
 
-Both download on first use and are cached (modelscope / huggingface hubs),
-so later runs are offline. The ASREngine facade routes to the configured
-engine and silently falls back to SenseVoice if Qwen3-ASR cannot load —
-dictation must keep working even when the bigger model is missing.
-
-Memory: only ONE engine is resident at a time — switching engines unloads
-the other (SenseVoice ~1 GB, Qwen3-ASR ~3.5-4 GB on MPS; the target machine
-has 16 GB and Ollama may hold another ~3.4 GB).
+ASRRouter keeps SenseVoice and its detector resident in both modes. The
+older ASREngine facade can also switch to a locally installed Qwen model.
 """
 import gc
+import os
+from pathlib import Path
+import re
 import threading
 
 import requests
@@ -69,6 +66,16 @@ def _release_memory() -> None:
         pass
 
 
+def _cached_model(repo, fallback, *extra):
+    """Use a complete local ModelScope download even when the hub is offline."""
+    root = Path(os.environ.get("MODELSCOPE_CACHE") or "~/.cache/modelscope").expanduser()
+    folder = root / "iic" / repo
+    required = ("configuration.json", "config.yaml", "model.pt", "am.mvn", *extra)
+    if all((folder / name).is_file() for name in required):
+        return str(folder)
+    return fallback
+
+
 class SenseVoiceEngine:
     """Lazy-loading wrapper around funasr AutoModel(SenseVoiceSmall)."""
 
@@ -87,8 +94,9 @@ class SenseVoiceEngine:
             from funasr import AutoModel
 
             self._model = AutoModel(
-                model="iic/SenseVoiceSmall",
-                vad_model="fsmn-vad",
+                model=_cached_model("SenseVoiceSmall", "iic/SenseVoiceSmall",
+                                    "tokens.json", "chn_jpn_yue_eng_ko_spectok.bpe.model"),
+                vad_model=_cached_model("speech_fsmn_vad_zh-cn-16k-common-pytorch", "fsmn-vad"),
                 vad_kwargs={"max_single_segment_time": 30000},
                 device="cpu",
                 disable_update=True,
@@ -98,6 +106,25 @@ class SenseVoiceEngine:
         with self._lock:
             self._model = None
         _release_memory()
+
+    def has_speech(self, audio) -> bool:
+        """Use the resident FSMN detector before a remote request.
+
+        Only a clear negative should suppress recognition. If local preload
+        failed or the detector is unavailable, remote ASR must still work.
+        """
+        if not audio.any():
+            return False
+        model = self._model
+        if model is None:
+            return True
+        try:
+            rows = model.inference(audio, model=model.vad_model, kwargs=model.vad_kwargs,
+                                   disable_pbar=True, cache={})
+            return not rows or any(row["value"] for row in rows)
+        except Exception as exc:
+            log("vad", f"detector unavailable ({type(exc).__name__})")
+            return True
 
     def transcribe(self, wav_path: str, language: str = "auto",
                    context: list = None) -> str:
@@ -174,27 +201,33 @@ class Qwen3ASREngine:
 
 
 class RemoteQwenASRBackend:
-    """Remote Qwen3-ASR served by vLLM's OpenAI `/v1/audio/transcriptions`.
+    """Remote Qwen3-ASR over an OpenAI-compatible transcription endpoint.
 
-    The wav is POSTed as multipart; the hot-word/vocab `context` goes into the
-    `prompt` field for native decode-time biasing (far stronger than SenseVoice's
-    post-hoc phonetic recovery). `timeout=(connect_timeout, total_timeout)`: the
-    connect timeout fast-fails an unreachable/asleep box (the common Tailscale-down
-    case); the read timeout is a generous cap on a one-shot transcription so a
-    legitimately-working request is never cut off. Any failure raises
-    `ASRUnavailable`, never a fabricated transcript, so the router falls back.
+    Send audio and optional decode-time hints as multipart form fields.
+    The timeout pair limits connection setup and inactivity while reading.
+    Raise ASRUnavailable on transport or protocol failure for local fallback.
     """
 
     name = "qwen3"
 
     def __init__(self, base_url: str, model: str,
                  connect_timeout: float = 1.0, total_timeout: float = 30.0,
-                 api_key: str = ""):
+                 api_key: str = "", temperature: float = 0):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.connect_timeout = connect_timeout
         self.total_timeout = total_timeout
         self.api_key = (api_key or "").strip()
+        self.temperature = temperature
+        self._http = requests.Session()
+
+    @classmethod
+    def from_config(cls, config):
+        def get(key):
+            return config.get("qwen_asr_" + key)
+        return cls(get("url"), get("model"), get("connect_timeout"), get("total_timeout"),
+                   api_key=os.environ.get("WHISPERFLOW_QWEN_ASR_API_KEY") or get("api_key"),
+                   temperature=get("temperature"))
 
     def _auth_headers(self) -> dict:
         if not self.api_key:
@@ -202,10 +235,11 @@ class RemoteQwenASRBackend:
         return {"Authorization": f"Bearer {self.api_key}"}
 
     def _form_data(self, language: str, context: list) -> dict:
-        """Build the multipart text fields. `context` (the vocab_terms list) goes
+        """Build the multipart text fields. `context` (the selected terms) goes
         into `prompt` for native decode-time biasing; language maps via
-        QWEN_LANGUAGE_MAP (auto/mixed omit the field for auto-detect)."""
-        data = {"model": self.model, "response_format": "json"}
+        VLLM_ASR_LANGUAGE_MAP (omit the field for auto-detection)."""
+        data = {"model": self.model, "response_format": "json",
+                "temperature": str(self.temperature)}
         lang = VLLM_ASR_LANGUAGE_MAP.get(language)
         if lang:
             data["language"] = lang
@@ -220,24 +254,28 @@ class RemoteQwenASRBackend:
         ASRUnavailable so the router falls back — never a fabricated transcript."""
         if resp.status_code != 200:
             raise ASRUnavailable(
-                f"Qwen3-ASR HTTP {resp.status_code} at {self.base_url}"
+                f"Qwen3-ASR HTTP {resp.status_code}"
             )
         try:
             body = resp.json()
         except ValueError as exc:  # malformed JSON body
             raise ASRUnavailable(
-                f"Qwen3-ASR bad response at {self.base_url}: {exc}"
+                "Qwen3-ASR invalid JSON response"
             ) from exc
-        if not isinstance(body, dict) or "text" not in body:
-            raise ASRUnavailable(f"Qwen3-ASR malformed response: {body!r:.80}")
-        return (body.get("text") or "").strip()
+        if not isinstance(body, dict) or not isinstance(body.get("text"), str):
+            raise ASRUnavailable("Qwen3-ASR response missing transcript text")
+        # Some Qwen servers expose the decoder's language prefix in the text.
+        return re.sub(r"^language\s+[^<\n]{1,80}<asr_text>\s*", "",
+                      body["text"].strip(), count=1, flags=re.I)
 
     def transcribe(self, wav_path: str, language: str = "auto",
                    context: list = None) -> str:
         with open(wav_path, "rb") as f:
-            audio = f.read()
+            return self.transcribe_bytes(f.read(), language, context)
+
+    def transcribe_bytes(self, audio, language="auto", context=None):
         try:
-            resp = requests.post(
+            resp = self._http.post(
                 f"{self.base_url}/audio/transcriptions",
                 allow_redirects=False,
                 files={"file": ("audio.wav", audio, "audio/wav")},
@@ -247,8 +285,7 @@ class RemoteQwenASRBackend:
             )
         except requests.RequestException as exc:
             raise ASRUnavailable(
-                f"Qwen3-ASR unreachable/slow at {self.base_url}: "
-                f"{exc.__class__.__name__}"
+                f"Qwen3-ASR unreachable/slow: {exc.__class__.__name__}"
             ) from exc
         return self._parse_response(resp)
 

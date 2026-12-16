@@ -49,6 +49,7 @@ struct OptionsHeader:View {
 struct SettingsPage: View {
     @State private var resetKeys = false
     @State private var showTextOptions = false
+    @State private var showPerformance = false
     @State private var rate:Double?
     @State private var typedRate:String?
     @FocusState private var editingRate:Bool
@@ -74,6 +75,13 @@ struct SettingsPage: View {
                     }.padding(.horizontal,4).padding(.vertical,16)
                         .id(m.settingsTab).transition(.opacity.combined(with:.offset(y:8)))
                 }.padding(.horizontal,-4)
+                    .onChange(of:showPerformance) { _,open in
+                        if open {
+                            DispatchQueue.main.asyncAfter(deadline:.now() + (m.reduced ? 0.01 : 0.24)) {
+                                withAnimation(m.motion) { scroll.scrollTo("performance",anchor:.bottom) }
+                            }
+                        }
+                    }
                     .onChange(of:showTextOptions) { _,open in
                         guard open else { return }
                         DispatchQueue.main.asyncAfter(deadline:.now() + (m.reduced ? 0.01 : 0.24)) {
@@ -201,7 +209,7 @@ struct SettingsPage: View {
             SettingRow(t("AI cleanup","AI 清理"),t("Translation and writing always use the private model.","翻譯同生成會繼續使用私人模型。"),"sparkles",.violet) {
                 toggle("llm_enabled",m.prefs.llm_enabled)
             }
-            SettingRow(t("Language model","語言模型"), m.prefs.vllm_model,"cpu",.indigo) {
+            SettingRow(t("Language model","語言模型"), m.presetLabel(m.prefs.vllm_preset) + " · " + m.prefs.vllm_model,"cpu",.indigo) {
                 edit("llm")
             }
         }.padding(5).well().rise(1)
@@ -219,6 +227,7 @@ struct SettingsPage: View {
                 }
             }
         }.padding(5).well().rise(1)
+        PerformanceView(expanded:$showPerformance).id("performance")
     }
     private func edit(_ kind:String) -> some View {
         Button { m.send("editModel",["key":kind]) } label: {

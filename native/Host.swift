@@ -43,6 +43,17 @@ import AVFoundation
                 withAnimation(model.motion) { model.prefs = prefs }
             } else { model.prefs = prefs }
             if old != model.zh { host.buildMenu() }
+        case "performance":
+            model.performance = try decoder.decode(Performance.self, from:data)
+        case "hintInfo":
+            model.hintInfo = try decoder.decode(HintInfo.self, from:data)
+        case "hintResult":
+            let result = try decoder.decode(HintResult.self, from:data)
+            if model.hintRequest == result.id {
+                model.hintRequest = nil
+                model.hintResult = result
+                if result.status == "changed" { model.send("hintInfo") }
+            }
         case "modelDraft":
             model.modelReply = nil
             model.editor = try decoder.decode(ModelDraft.self, from:data)
@@ -62,6 +73,7 @@ import AVFoundation
         case "activity":
             let a = try decoder.decode(Activity.self, from: data)
             if !model.activity.recording && a.recording { model.meter.started = Date() }
+            if model.activity.state != a.state { model.phaseStarted = Date() }
             model.activity = a
             host.activityChanged()
         case "question":

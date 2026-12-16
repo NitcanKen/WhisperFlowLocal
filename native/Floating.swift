@@ -23,7 +23,7 @@ struct RecordingHUD: View {
                 TimerLabel(start:m.meter.started).font(.system(size:13,weight:.semibold,design:m.theme.typeface))
             } else {
                 ProgressView().controlSize(.small)
-                Text(m.phaseLabel).font(.system(size:14,weight:.medium))
+                PhaseLabel().font(.system(size:14,weight:.medium))
             }
         }.padding(.horizontal,19).padding(.vertical,12).frame(minHeight:52)
             .glass(RoundedRectangle(cornerRadius:m.theme == .prism ? 26 : m.theme.radius,style:.continuous))

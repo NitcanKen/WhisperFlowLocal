@@ -1,5 +1,17 @@
 import SwiftUI
 
+extension Studio {
+    func presetLabel(_ key:String) -> String {
+        switch key {
+        case "fast": return t("Fast","快速")
+        case "balanced": return t("Balanced","平衡")
+        case "quality": return t("Quality","高質素")
+        case "custom": return t("Custom","自訂")
+        default: return t("Auto","自動")
+        }
+    }
+}
+
 struct ModelDraft: Identifiable, Decodable {
     let kind, credential: String
     let values, defaults: [String:String]
@@ -93,14 +105,16 @@ struct ModelEditor:View {
                             Spacer(minLength:0)
                         }
                         Divider()
-                        OptionsHeader(title:t("Advanced","進階設定"),expanded:$advanced)
+                        OptionsHeader(title:t("Advanced","進階設定"),expanded:$advanced).id("advanced")
                         if advanced {
                             VStack(spacing:10) {
                                 if speech {
+                                    number("temperature",t("Recognition temperature","語音辨識溫度"),"0–1")
                                     number("fallback_threshold",t("Failures before switching to local","連續失敗後轉用本機"),t("attempts","次"))
                                     number("fallback_cooldown",t("Retry remote after","再次嘗試遠端辨識"),t("seconds","秒"))
                                 } else {
-                                    number("max_tokens",t("Maximum output","最大輸出長度"),"tokens")
+                                    sampling
+                                    number("max_tokens",t("Output ceiling","輸出上限"),"tokens")
                                     HStack {
                                         Text(t("Reasoning effort","推理設定"))
                                         Spacer()
@@ -111,22 +125,22 @@ struct ModelEditor:View {
                                     }
                                 }
                                 number("connect_timeout",t("Connection timeout","連線逾時"),t("seconds","秒"))
-                                if !speech { number("ttft_timeout",t("Time to first token","等待首個 token"),t("seconds","秒")) }
-                                number("total_timeout",t("Request timeout","請求逾時"),t("seconds","秒"))
-                            }.controlSize(.regular).id("advanced")
+                                if !speech { number("ttft_timeout",t("Read timeout","讀取逾時"),t("seconds","秒")) }
+                                number("total_timeout",speech ? t("Read timeout","讀取逾時") : t("Request timeout","請求逾時"),t("seconds","秒"))
+                            }.controlSize(.regular)
                         }
                     }.textFieldStyle(.roundedBorder).controlSize(.large).padding(26)
                 }.disabled(saving)
                     .onChange(of:advanced) { _,show in
                         guard show else { return }
                         DispatchQueue.main.asyncAfter(deadline:.now() + (m.reduced ? 0.01 : 0.24)) {
-                            withAnimation(m.motion) { scroll.scrollTo("advanced",anchor:.bottom) }
+                            withAnimation(m.motion) { scroll.scrollTo("advanced",anchor:.top) }
                         }
                     }
                     .onChange(of:status) { _,error in
                         if !error.isEmpty && error != "saved" {
                             withAnimation(m.motion) {
-                                scroll.scrollTo(advancedKeys.contains(error) ? "advanced" : "credentials",anchor:.center)
+                                scroll.scrollTo(advancedKeys.contains(error) ? error : "credentials",anchor:.center)
                             }
                         }
                     }
@@ -135,6 +149,9 @@ struct ModelEditor:View {
             HStack {
                 Button(t("Restore defaults","還原預設值")) { reset = true }.disabled(saving)
                 Spacer()
+                if advancedKeys.contains(status) {
+                    Text(probeText).font(.callout).foregroundStyle(.orange)
+                }
                 Button(t("Cancel","取消")) { m.editor = nil }.keyboardShortcut(.cancelAction).disabled(saving)
                 Button(t("Save","儲存")) { submit(check:false) }.keyboardShortcut(.defaultAction).disabled(!canSave)
             }.padding(.horizontal,26).padding(.vertical,16)
@@ -209,6 +226,35 @@ struct ModelEditor:View {
     private func binding(_ key:String) -> Binding<String> {
         Binding(get:{fields[key] ?? ""},set:{fields[key] = $0})
     }
+    private var sampling:some View {
+        let t = m.t
+        let preset = fields["preset"] ?? "auto"
+        let budget = ["fast":"1,024","balanced":"2,048","quality":"4,096"][preset]
+        return VStack(alignment:.leading,spacing:10) {
+            HStack {
+                Text(t("Generation preset","生成模式"))
+                Spacer()
+                Picker(t("Generation preset","生成模式"),selection:binding("preset")) {
+                    ForEach(["auto","fast","balanced","quality","custom"],id:\.self) { key in
+                        Text(m.presetLabel(key)).tag(key)
+                    }
+                }.labelsHidden().frame(width:177).id("preset")
+            }
+            if preset == "custom" {
+                number("temperature",t("Temperature","生成溫度"),"0–2")
+                number("top_p","Top P","0.01–1")
+                number("top_k",t("Top K · 0 omits this option","Top K · 0 代表略過此參數"),"0–64")
+                Text(t("Verbatim cleanup and question planning always use temperature 0.",
+                       "原文清理同規劃補充問題會固定用溫度 0。"))
+            } else if let budget {
+                Text(t("Writing gets up to \(budget) tokens. Long transcripts can use more, within your ceiling.",
+                       "生成內容最多用 \(budget) tokens。長篇聽寫可以用多啲，最高去到你設定嘅上限。"))
+            } else {
+                Text(t("Adjusts sampling and length to the task. Writing and translation get more room than short edits.",
+                       "按任務調節採樣同長度。生成同翻譯會比短句清理預留更多輸出空間。"))
+            }
+        }.font(.callout).fixedSize(horizontal:false,vertical:true)
+    }
     private func number(_ key:String,_ title:String,_ unit:String) -> some View {
         HStack {
             Text(title)
@@ -216,7 +262,7 @@ struct ModelEditor:View {
             TextField(title,text:binding(key)).labelsHidden().multilineTextAlignment(.trailing)
                 .frame(width:96).foregroundStyle(status == key ? Color.red : .primary)
             Text(unit).font(.callout).foregroundStyle(.secondary).frame(width:58,alignment:.leading)
-        }
+        }.id(key)
     }
     private func invalidate(clearCatalog:Bool = true) {
         checking = false
@@ -235,7 +281,8 @@ struct ModelEditor:View {
         m.send(check ? "probeModel" : "saveModel",["key":draft.kind,"fields":input,"id":request])
     }
     private var advancedKeys:[String] {
-        ["fallback_threshold","fallback_cooldown","connect_timeout","total_timeout","ttft_timeout","max_tokens","reasoning_effort"]
+        ["fallback_threshold","fallback_cooldown","connect_timeout","total_timeout","ttft_timeout","max_tokens",
+         "reasoning_effort","preset","temperature","top_p","top_k"]
     }
     private var statusColor:Color {
         status.isEmpty ? .secondary : status == "online" ? .green : .orange

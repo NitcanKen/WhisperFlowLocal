@@ -6,11 +6,13 @@ from urllib.parse import urlsplit
 import requests
 
 from .config import DEFAULTS
+from .inference import PRESETS
 
 _PREFIX = {"llm": "vllm", "asr": "qwen_asr"}
 _COMMON = ("url", "model", "connect_timeout", "total_timeout")
-_EXTRA = {"llm": ("ttft_timeout", "max_tokens", "reasoning_effort"),
-          "asr": ("fallback_threshold", "fallback_cooldown")}
+_EXTRA = {"llm": ("ttft_timeout", "max_tokens", "reasoning_effort", "preset",
+                  "temperature", "top_p", "top_k"),
+          "asr": ("fallback_threshold", "fallback_cooldown", "temperature")}
 
 
 class SettingError(ValueError):
@@ -66,6 +68,15 @@ def validated_settings(config, kind, fields, *, probe=False):
     values = {"url": url, "model": model.strip()}
     for field in ("connect_timeout", "total_timeout", *_EXTRA[kind]):
         raw = fields.get(field)
+        if (kind == "llm" and fields.get("preset") != "custom"
+                and field in ("temperature", "top_p", "top_k")):
+            # Hidden fields cannot block switching back to an automatic policy.
+            raw = config.get(_key(kind, field))
+        if field == "preset":
+            if raw not in PRESETS:
+                raise SettingError(field)
+            values[field] = raw
+            continue
         if field == "reasoning_effort":
             if raw not in ("none", ""):
                 raise SettingError(field)
@@ -75,10 +86,12 @@ def validated_settings(config, kind, fields, *, probe=False):
             value = float(raw)
         except (TypeError, ValueError, OverflowError):
             raise SettingError(field) from None
-        if (isinstance(raw, bool) or not math.isfinite(value) or value > 2147483647
-                or value < 0 or (value == 0 and field != "fallback_cooldown")):
+        upper = {"temperature": 1 if kind == "asr" else 2, "top_p": 1, "top_k": 64}
+        if (isinstance(raw, bool) or not math.isfinite(value) or value > upper.get(field, 2147483647)
+                or value < 0 or (field == "top_p" and value < 0.01)
+                or (value == 0 and field not in ("fallback_cooldown", "temperature", "top_k"))):
             raise SettingError(field)
-        if field in ("max_tokens", "fallback_threshold"):
+        if field in ("max_tokens", "fallback_threshold", "top_k"):
             if not value.is_integer():
                 raise SettingError(field)
             value = int(value)

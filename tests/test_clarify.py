@@ -272,7 +272,7 @@ def test_generate_pairs_only_the_answered_questions():
     seen = {}
 
     class B(BaseLLMBackend):
-        def _chat(self, system, user, force_json=False):
+        def _chat(self, system, user, force_json=False, *, task=None):
             seen.update(system=system, user=user)
             return "written"
 
@@ -296,7 +296,7 @@ def test_answers_are_restated_at_the_end_of_the_user_message():
     seen = {}
 
     class B(BaseLLMBackend):
-        def _chat(self, system, user, force_json=False):
+        def _chat(self, system, user, force_json=False, *, task=None):
             seen.update(system=system, user=user)
             return "written"
 
@@ -313,7 +313,7 @@ def test_no_trailing_restatement_when_nothing_was_answered():
     seen = {}
 
     class B(BaseLLMBackend):
-        def _chat(self, system, user, force_json=False):
+        def _chat(self, system, user, force_json=False, *, task=None):
             seen["user"] = user
             return "written"
 

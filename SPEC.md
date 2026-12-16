@@ -25,16 +25,14 @@ of truth. "Done" = every acceptance criterion below is implemented for real and 
 - **ASR = SenseVoiceSmall** via **`funasr`** `AutoModel("iic/SenseVoiceSmall")` + `fsmn-vad`,
   auto-language + inverse-text-normalization; emotion/event tags stripped from output.
   (Accepted equivalent if funasr install fails: `sherpa-onnx` SenseVoice int8.)
-- **ASR backends (as of 2026-11-09):** `asr_engine="sensevoice"` selects local
-  SenseVoice. Qwen3.8 has priority on the private server. The Qwen3-ASR-1.7B co-hosting trial
-  was stopped because it left only about 0.64 GiB per card. The optional remote
-  Qwen3-ASR adapter remains available for an independently provisioned private
-  endpoint, with SenseVoice fallback and the shared 3-strike circuit breaker.
-  `vocab_terms` drives `apply_phonetic_hotwords` for SenseVoice. See
-  `docs/superpowers/specs/2026-07-08-qwen-asr-remote-backend-design.md`.
-- **LLM = `Qwen3.8-Flash-Next-FP8` via vLLM on the private server.** Thinking mode MUST be
-  disabled so it returns only the corrected text, with no `<think>` blocks.
-  Each LLM request sets `max_tokens` from `vllm_max_tokens` (default 1024).
+- **ASR backends** default to local SenseVoice. The optional private Qwen3-ASR
+  endpoint uses the transcription `prompt` for contextual hints. A remote failure
+  immediately falls back to local recognition. By default two consecutive
+  failures pause remote requests for 30 seconds.
+- **LLM** uses the configured private OpenAI-compatible chat endpoint. Keep
+  thinking disabled. Choose sampling and output budgets by task, respecting
+  `vllm_max_tokens` (default ceiling 4,096). An interrupted or truncated answer
+  must take the failure path before any insertion.
 - **LLM backend (as of 2026-11-09):** `llm_backend="remote"` sends every cleanup
   request to the selected vLLM endpoint (localhost by default). Remote failure propagates to the
   app's deterministic cleanup path; local Ollama is never contacted. Legacy
@@ -63,6 +61,9 @@ of truth. "Done" = every acceptance criterion below is implemented for real and 
 - B2 **VAD** handles multi-second / multi-sentence utterances.
 - B3 **Language mode**: Auto / Cantonese / English / Mixed (selectable; Auto is default).
 - B4 Model files download on first run with **visible progress**; cached afterwards (fully offline).
+- B5 Use the resident local voice detector to suppress non-speech before
+  ordinary remote transcription. Retry likely glossary echoes once without
+  hints. Unavailable local detection must not disable remote recognition.
 - AC: a real audio clip → real transcript printed (not asserted).
 
 ### C. AI formatting & generation (LLM layer, toggleable)
@@ -110,6 +111,12 @@ of truth. "Done" = every acceptance criterion below is implemented for real and 
   user had selected. The user's explicit formatting
   choice is authoritative. `Config.load` migrates old `app_rules` away.
 - D3 All personalization persists in config.
+- D4 Qwen hints support Smart, Extended and Off. Rank only declared terms
+  locally. Keep phonetic post-processing specific to SenseVoice. Explicit
+  dictionary rules work on both engines.
+- D5 A user-initiated comparison submits the selected last recording twice at
+  temperature zero with and without hints. Show raw results only. Refuse a
+  changed recording and leave insertion, History and usage statistics untouched.
 - AC: a dictionary replacement demonstrably changes output.
 
 ### E. Text injection
@@ -124,7 +131,7 @@ of truth. "Done" = every acceptance criterion below is implemented for real and 
 - AC: injection path exercised (documented manual check for cross-app paste + automated clipboard test).
 
 ### F. History
-- F1 Persist every transcription (timestamp, raw text, formatted text, app, profile) in SQLite.
+- F1 Persist every transcription (timestamp, raw text, formatted text, app, profile, actual ASR engine) in SQLite.
 - F2 View recent transcripts in Studio. Search History by app, original or result,
   copy or re-insert an entry, delete one entry or clear the library.
 - F3 History and Vocabulary share range selection, multi-select, filtered
@@ -169,7 +176,7 @@ of truth. "Done" = every acceptance criterion below is implemented for real and 
 
 ### J. Testing & verification
 - J1 Real **end-to-end** script: real audio → real SenseVoiceSmall transcript →
-  real Qwen3.8 cleanup → printed output.
+  real configured private model cleanup → printed output.
 - J2 Automated tests for: voice-command parsing (C3), dictionary replacement (D1), the
   Verbatim rewrite guard (C2 — accepts filler/punctuation edits, rejects translation,
   reordering, insertion and summarising), clarify parsing + the worker/main handoff (C4),

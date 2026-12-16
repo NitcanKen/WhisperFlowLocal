@@ -93,6 +93,30 @@ a range. Outside text fields, ⌘A selects all matching results across pages,
 search to clear the selection. Use **Undo** or ⌘Z while the deletion notice
 is visible. **Clear History** permanently clears the entire library.
 
+## Using vocabulary with Qwen3-ASR
+
+**Vocabulary → Qwen hints** controls the terms sent with audio. Both bare
+terms and the target side of a replacement can guide recognition. A compatible
+speech server receives a comma-separated `prompt`. It may choose another
+spelling when the audio supports it. SenseVoice uses local phonetic correction
+after transcription. An explicit replacement rule applies to either engine.
+
+- **Smart** selects up to 24 terms within 640 characters. For larger lists
+  it prioritizes new entries and terms used recently in the destination app.
+  Ranking runs locally over the last 40 results. Only saved terms can enter
+  the prompt.
+- **Extended** allows up to 100 terms within 2,048 characters. Longer prompts
+  can bias unrelated words. Use Compare to check a problematic phrase.
+- **Off** disables Qwen speech hints. Dictionary rules, spelling preferences
+  and language model cleanup remain independent.
+
+**Compare** shows the time of the last recording. Confirming sends the same
+audio to the selected speech server twice at temperature zero, first without
+hints and then with them. Expand the result to see which terms were sent.
+The comparison shows raw ASR output, bypassing normal speech detection,
+automatic retries, cleanup, insertion and History. No audio is sent by opening
+the panel. An unchanged result for one phrase is inconclusive.
+
 ## Models and privacy
 
 **Speech recognition is local by default. AI cleanup is enabled by default**
@@ -102,7 +126,7 @@ after model download, use the settings in [First recording](#first-recording).
 | Feature | Where data goes |
 | --- | --- |
 | SenseVoice | Audio stays on the Mac. |
-| Optional Qwen3-ASR | Audio goes to the selected transcription server. Local SenseVoice is the fallback. |
+| Optional Qwen3-ASR | The selected server receives audio and enabled hints. Local SenseVoice is the fallback. |
 | AI cleanup, translation and Write | The private vLLM server receives text and relevant vocabulary. Translation and Write use it even when cleanup is off. |
 | Find models | Requests the server catalogue with the configured credential. No recording or transcript is included. |
 
@@ -112,6 +136,24 @@ Choose **Find models** to browse available IDs or enter one manually while
 offline. Advanced controls cover timeouts, output limits and ASR fallback.
 Save applies changes to the next recording. Remote speech recognition
 requires explicitly selecting Qwen3-ASR.
+
+For normal Qwen recordings, the resident local voice detector skips non-speech
+before upload. A suspected glossary echo gets one retry without hints.
+A remote error sends that recording to SenseVoice immediately. By default
+two consecutive failures pause remote attempts for 30 seconds.
+
+**Language model → Configure → Advanced** offers Auto, Fast, Balanced,
+Quality and Custom. Auto adapts the sampling and output budget to the task.
+The three fixed presets budget 1,024, 2,048 or 4,096 tokens for Write.
+Long dictations can request more space, within the configured ceiling.
+Custom exposes temperature and Top P. Set Top K to zero to omit it.
+Verbatim cleanup and clarification planning always use temperature zero.
+
+**Settings → Models → Processing times** shows median and 95th percentile
+times for the last 100 runs in memory, with local fallbacks and error counts.
+Only runs that used a stage count toward its percentiles. Total time excludes
+waiting for clarification. History details identify the recognizer used for
+new entries. Older records have no engine label.
 
 The default language endpoint is `http://127.0.0.1:18804/v1`. Supply your
 own compatible service or follow the [SSH tunnel guide](docs/private-inference.md).
@@ -128,7 +170,8 @@ WhisperFlow stores data under `~/Library/Application Support/WhisperFlow-Local/`
   Launch-time `WHISPERFLOW_VLLM_API_KEY` and `WHISPERFLOW_QWEN_ASR_API_KEY`
   take precedence and lock the corresponding key and server controls.
 - `history.sqlite3` holds transcripts and results. Clearing History leaves
-  `app.log` and `last_recording.wav` intact. Both may contain private speech.
+  `app.log` and `last_recording.wav` intact. New recordings use owner-only
+  permissions. New ASR logs record character counts. Older logs may contain speech.
   Keep these files out of issue reports and commits.
 
 ## Development

@@ -1,4 +1,6 @@
 """Microphone capture at 16 kHz mono with a live input-level meter."""
+import os
+import tempfile
 import threading
 
 import numpy as np
@@ -60,7 +62,16 @@ class Recorder:
 
 
 def save_wav(audio: np.ndarray, path: str) -> str:
-    sf.write(path, audio, SAMPLE_RATE, subtype="PCM_16")
+    # A comparison can read the previous recording while capture completes.
+    # Publish a whole file with private permissions, never a partial WAV.
+    with tempfile.NamedTemporaryFile(suffix=".wav", dir=os.path.dirname(path), delete=False) as f:
+        try:
+            sf.write(f, audio, SAMPLE_RATE, subtype="PCM_16", format="WAV")
+            f.flush()
+            os.replace(f.name, path)
+        finally:
+            if os.path.exists(f.name):
+                os.remove(f.name)
     return path
 
 

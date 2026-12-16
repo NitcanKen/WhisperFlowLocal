@@ -10,6 +10,7 @@ struct Entry: Identifiable, Decodable, Equatable {
     let id: Int
     let ts: Double
     let raw, formatted, app, profile: String
+    let engine: String?
     var date: Date { Date(timeIntervalSince1970: ts) }
     var generated: Bool { profile == "Generate" }
     var symbol: String { generated ? "sparkles" : (profile == "Structured" ? "text.alignleft" : "waveform") }
@@ -28,6 +29,7 @@ struct Preferences: Decodable {
     let ptt, toggle, generate: String
     let words: [Word]
     let theme, appearance, motion, qwen_asr_model: String
+    let speech_hints, vllm_preset: String
     let traditional_hk: Bool
     let typing_cps: Double
 }
@@ -108,6 +110,11 @@ enum ListCommand { case selectAll, copy, delete, escape }
     @Published var prefs: Preferences
     @Published var library = Library()
     @Published var activity = Activity()
+    var phaseStarted = Date()
+    @Published var performance: Performance?
+    @Published var hintInfo: HintInfo?
+    @Published var hintResult: HintResult?
+    @Published var hintRequest: String?
     @Published var page = Page.studio
     @Published var settingsTab = "general"
     @Published var writing = false

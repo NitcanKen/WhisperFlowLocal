@@ -9,6 +9,7 @@ import traceback
 
 from . import i18n, launchagent, permissions
 from .keycap import pretty_combo, pretty_key
+from .inference import HINT_MODES
 
 
 CHOICES = {
@@ -20,6 +21,7 @@ CHOICES = {
     "theme": ("prism", "ink", "tape"),
     "appearance": ("system", "light", "dark"),
     "motion": ("system", "reduced"),
+    "speech_hints": HINT_MODES,
 }
 SWITCHES = ("llm_enabled", "punctuation", "copy_only", "typing_effect", "sounds",
             "traditional_hk", "onboarded")
@@ -28,7 +30,7 @@ SWITCHES = ("llm_enabled", "punctuation", "copy_only", "typing_effect", "sounds"
 def preference_snapshot(config):
     """Explicit allowlist. API keys, server addresses and arbitrary settings stay in Python."""
     values = {key: config.get(key) for key in (*CHOICES, *SWITCHES, "vllm_model",
-                                                "qwen_asr_model", "typing_cps")}
+                                                "qwen_asr_model", "typing_cps", "vllm_preset")}
     zh = i18n.is_chinese()
 
     def compact(label):

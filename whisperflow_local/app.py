@@ -10,13 +10,14 @@ from AppKit import NSApplication, NSAutoreleasePool
 
 from . import APP_NAME, launchagent, paths, permissions
 from .applog import log
-from .asr import RemoteQwenASRBackend, SenseVoiceEngine
+from .asr import ASRUnavailable, RemoteQwenASRBackend, SenseVoiceEngine
 from .asr_router import ASRRouter
 from .audio import Recorder, duration_seconds, save_wav
 from .clarify import CLARIFY_TIMEOUT, ClarifyRequest
 from .config import Config, DEFAULTS
 from .frontmost import frontmost_app_name, frontmost_pid
 from .history import History
+from .inference import SMART_LIMIT, Timings, looks_like_glossary, speech_hints
 from .hotkeys import HotkeyManager, retarget_hold, validate_shortcuts
 from .i18n import set_language, tr
 from .injector import copy_to_clipboard, delete_chars, insert, press_enter
@@ -43,6 +44,9 @@ class WhisperFlowApp:
         self.config = Config()
         set_language(self.config.get("ui_language"))
         self.recorder = Recorder()
+        self.timings = Timings()
+        self._compare_lock = threading.Lock()
+        self._session_app = ""
         self.asr = self._build_asr_router()
         self.history = History()
         self.llm = self._build_router()
@@ -304,6 +308,10 @@ class WhisperFlowApp:
             if key == "keys":
                 permissions.request_input_monitoring()
             subprocess.Popen(["open", f"x-apple.systempreferences:com.apple.preference.security?{pane}"])
+        elif action == "hintInfo":
+            self.ui.send("hintInfo", self._hint_info())
+        elif action == "compareHints":
+            self._start_comparison(event)
         elif action == "checkConnection":
             options = probe_options(self.config, "llm", {})
             threading.Thread(target=self._check_connection, args=(self.llm, options), daemon=True).start()
@@ -311,6 +319,66 @@ class WhisperFlowApp:
             self.ui.send("modelDraft", editor_snapshot(self.config, key))
         elif action in ("probeModel", "saveModel") and key in ("llm", "asr"):
             self._model_edit(event)
+
+    def _speech_hints(self, app):
+        mode = self.config.get("speech_hints")
+        # Keep newly added bare hints at the end, even with many dictionary rules.
+        terms = vocab_terms(self.config.get("dictionary"), []) + list(self.config.get("hotwords") or [])
+        recent = self.history.recent(40) if mode == "smart" and len(terms) > SMART_LIMIT else ()
+        return speech_hints(terms, mode, recent=recent, app=app)
+
+    @staticmethod
+    def _audio_id(stat):
+        return f"{stat.st_ino}-{stat.st_size}-{stat.st_mtime_ns}"
+
+    def _hint_info(self):
+        try:
+            stat = os.stat(paths.AUDIO_TMP)
+        except OSError:
+            return {"sample": "", "recorded": 0}
+        return {"sample": self._audio_id(stat), "recorded": stat.st_mtime}
+
+    def _start_comparison(self, event):
+        # Snapshot the destination before leaving the main thread. Never let
+        # a trial trigger local fallback, text delivery or a history entry.
+        reply = {"id": event["id"], "status": "busy"}
+        if self.asr.backend == "local" or self.state not in ("idle", "error") or not self._compare_lock.acquire(False):
+            self.ui.send("hintResult", reply)
+            return
+        try:
+            backend = RemoteQwenASRBackend.from_config(self.config)
+            args = (reply, event["sample"], backend, self.config.get("language"), self._session_app)
+            threading.Thread(target=self._compare_hints, args=args, daemon=True).start()
+        except Exception:
+            self._compare_lock.release()
+            self.ui.send("hintResult", reply)
+
+    def _compare_hints(self, reply, sample, backend, language, app):
+        try:
+            reply["status"] = "changed"
+            with open(paths.AUDIO_TMP, "rb") as f:
+                # Check both sides of the read. A new recording may have
+                # replaced the one the user explicitly chose to compare.
+                if self._audio_id(os.fstat(f.fileno())) != sample:
+                    return
+                audio = f.read()
+                if self._audio_id(os.fstat(f.fileno())) != sample:
+                    return
+            hints = self._speech_hints(app)
+            if not hints:
+                reply["status"] = "empty"
+                return
+            backend.temperature = 0
+            before = backend.transcribe_bytes(audio, language)
+            after = backend.transcribe_bytes(audio, language, hints)
+            reply.update(status="ok", before=before, after=after, terms=hints)
+        except ASRUnavailable:
+            reply["status"] = "offline"
+        except OSError:
+            reply["status"] = "changed"
+        finally:
+            self._compare_lock.release()
+            self._updates.put(("hintResult", reply))
 
     def _offer_undo(self, scope, old, count):
         self._removal_id += 1
@@ -358,6 +426,7 @@ class WhisperFlowApp:
         if error is None:
             self._updates.put(("connection", "online"))
             return
+        self.timings.current["failed"] = True
         if "token limit" in str(error):
             return tr("studio_too_long")
         self._updates.put(("connection", "offline"))
@@ -390,6 +459,7 @@ class WhisperFlowApp:
                     pid = frontmost_pid()
                     self._target_pid = pid
                     self._local_session = action == "studio" or pid == os.getpid()
+                    self._session_app = "WhisperFlow" if self._local_session else frontmost_app_name()
                     self._begin_recording(mode)
             except Exception as exc:
                 self.state, self.state_msg = "error", str(exc)
@@ -453,6 +523,8 @@ class WhisperFlowApp:
     def _work_loop(self):
         while True:
             kind, payload = self._jobs.get()
+            if kind != "insert":
+                self.timings.begin()
             pool = NSAutoreleasePool.alloc().init()
             try:
                 if kind == "insert":
@@ -466,17 +538,40 @@ class WhisperFlowApp:
                 self.state_msg = f"{tr('notify_pipeline_err')}: {exc}"
                 play("error", self.config.get("sounds"))
             finally:
+                if kind != "insert":
+                    self._updates.put(("performance", self.timings.finish(self.state == "error")))
                 del pool
+
+    def _transcribe(self, audio):
+        with self.timings.measure("asr"):
+            wav = save_wav(audio, paths.AUDIO_TMP)
+            log("audio", f"{duration_seconds(audio):.1f}s captured")
+            remote = self.asr.backend == "auto"
+            if remote and not self.asr.local.has_speech(audio):
+                log("vad", "no speech detected")
+                return ""
+            hints = self._speech_hints(self._session_app) if remote else []
+            language = self.config.get("language")
+            raw = self.asr.transcribe(wav, language, context=hints)
+            if self.asr.engine_name == "qwen3" and looks_like_glossary(raw, hints):
+                log("asr", "possible glossary echo, retrying without hints")
+                raw = self.asr.transcribe(wav, language)
+            self._asr_fallback = self.asr.backend == "auto" and self.asr.engine_name == "sensevoice"
+            self.timings.current["fallback"] = self._asr_fallback
+            log("asr", f"({self.asr.engine_name}) chars={len(raw)}")
+            return raw
+
+    def _clean_base(self, text, vocab, hk):
+        cleaned = quick_clean(text, vocab=vocab, hk=hk)
+        # Remote Qwen has already heard the glossary at decode time. Do not
+        # second-guess its output with blanket fuzzy replacements.
+        if self.asr.engine_name == "sensevoice":
+            return apply_phonetic_hotwords(cleaned, vocab)
+        return cleaned
 
     def _process_audio(self, audio):
         output_language = self.config.get("output_language")
-        wav = save_wav(audio, paths.AUDIO_TMP)
-        log("audio", f"{duration_seconds(audio):.1f}s captured")
-        raw = self.asr.transcribe(wav, self.config.get("language"),
-                                  context=self._vocab_list())
-        # engine_name is read after transcribe so a mid-call fallback shows.
-        log("asr", f"({self.asr.engine_name}) "
-                   + (raw if raw.strip() else "(empty)"))
+        raw = self._transcribe(audio)
         if not raw.strip():
             self.state = "idle"
             self.state_msg = tr("status_heard_nothing")
@@ -498,7 +593,7 @@ class WhisperFlowApp:
             self.state = "idle"
             return
 
-        app_name = "WhisperFlow" if self._local_session else frontmost_app_name()  # recorded in history only
+        app_name = self._session_app
         profile = self.config.get("profile")
 
         formatted = parsed.text
@@ -508,16 +603,16 @@ class WhisperFlowApp:
             self.state_msg = tr("status_translating",
                                 language=tr(f"output_language_{output_language}"))
             vocab = self._vocab_list()
-            base = apply_phonetic_hotwords(
-                quick_clean(parsed.text, vocab=vocab, hk=False), vocab)
+            base = self._clean_base(parsed.text, vocab, False)
             try:
-                formatted = self.llm.translate(base, output_language,
-                                                profile=profile, vocab=vocab)
+                with self.timings.measure("ai"):
+                    formatted = self.llm.translate(base, output_language,
+                                                    profile=profile, vocab=vocab)
                 self._model_status()
                 log("route", f"translation ({output_language}, {self.llm.model})")
             except LLMUnavailable as exc:
                 self.history.add(raw, parsed.text, app_name,
-                                 f"{profile} (translation failed)")
+                                 f"{profile} (translation failed)", self.asr.engine_name)
                 self._updates.put(("dirty", None))
                 self.state = "error"
                 self.state_msg = tr("status_translation_failed")
@@ -531,41 +626,33 @@ class WhisperFlowApp:
             try:
                 if profile == "Verbatim":
                     vocab = self._vocab_list()
-                    base = quick_clean(parsed.text, vocab=vocab, hk=hk)
-                    # Deterministic hot-word recovery first (SenseVoice has no
-                    # model-level biasing), then the LLM for general homophones.
-                    base = apply_phonetic_hotwords(base, vocab)
+                    base = self._clean_base(parsed.text, vocab, hk)
                     # One call, two channels: a whole-utterance repunctuation
                     # (accepted only if guard_verbatim proves it merely deleted
                     # characters and changed marks) plus a homophone edit list.
-                    out = self.llm.propose_cleanup(base, vocab=vocab)
+                    with self.timings.measure("ai"):
+                        out = self.llm.propose_cleanup(base, vocab=vocab)
                     guarded = guard_verbatim(base, out["clean"])
                     if out["clean"] and guarded is base:
                         log("route", "verbatim rewrite REJECTED by guard")
                     formatted = apply_edits(guarded, out["edits"], vocab=vocab)
-                    log("route", f"llm cleanup ({self.llm.model}): "
-                                 f"{out['edits'] if out['edits'] else 'no edits'}")
+                    log("route", f"llm cleanup ({self.llm.model}) edits={len(out['edits'])}")
                 else:
-                    formatted = self.llm.format_text(parsed.text, profile,
-                                                     vocab=self._vocab_list())
+                    with self.timings.measure("ai"):
+                        formatted = self.llm.format_text(parsed.text, profile,
+                                                         vocab=self._vocab_list())
                     if hk:
                         formatted = to_hk(formatted)
                     log("route", f"llm rewrite ({profile}, {self.llm.model})")
                 self._model_status()
             except LLMUnavailable as exc:
-                formatted = apply_phonetic_hotwords(
-                    quick_clean(parsed.text, vocab=self._vocab_list(), hk=hk),
-                    self._vocab_list())
+                formatted = self._clean_base(parsed.text, self._vocab_list(), hk)
                 log("route", f"quick_clean + hotwords fallback — {exc}")
                 explanation = self._model_status(exc)
                 notice = explanation if explanation == tr("studio_too_long") else tr("studio_offline")
                 self._updates.put(("toast", {"text": notice, "icon": "exclamationmark.circle.fill"}))
         elif parsed.text:
-            # LLM toggled off: deterministic cleanup + hot-word recovery so
-            # 繁體/spacing and known-term homophones still get fixed offline.
-            formatted = apply_phonetic_hotwords(
-                quick_clean(parsed.text, vocab=self._vocab_list(), hk=hk),
-                self._vocab_list())
+            formatted = self._clean_base(parsed.text, self._vocab_list(), hk)
             log("route", "quick_clean + hotwords (LLM disabled)")
 
         if output_language != "auto" and "allcaps" in parsed.actions:
@@ -591,12 +678,7 @@ class WhisperFlowApp:
         NOTHING rather than pasting the user's own request into their app.
         """
         output_language = self.config.get("output_language")
-        wav = save_wav(audio, paths.AUDIO_TMP)
-        log("audio", f"{duration_seconds(audio):.1f}s captured (generate)")
-        raw = self.asr.transcribe(wav, self.config.get("language"),
-                                  context=self._vocab_list())
-        log("asr", f"({self.asr.engine_name}) request: "
-                   + (raw if raw.strip() else "(empty)"))
+        raw = self._transcribe(audio)
         if not raw.strip():
             self.state = "idle"
             self.state_msg = tr("status_heard_nothing")
@@ -611,16 +693,18 @@ class WhisperFlowApp:
             self._updates.put(("toast", {"text": self.state_msg, "icon": "waveform"}))
             return
 
-        app_name = "WhisperFlow" if self._local_session else frontmost_app_name()
+        app_name = self._session_app
         vocab = self._vocab_list()
         self.state = "generating"
         self.state_msg = tr("status_generating")
         try:
-            questions = self.llm.plan_generation(request, vocab=vocab,
-                                                 output_language=output_language)
+            with self.timings.measure("ai"):
+                questions = self.llm.plan_generation(request, vocab=vocab,
+                                                     output_language=output_language)
             answers = []
             if questions:
-                answers = self._ask_clarify(questions)
+                with self.timings.measure("questions"):
+                    answers = self._ask_clarify(questions)
                 # Only a panel failure returns None. Esc and a timeout both
                 # come back with the answers so far and still generate.
                 if answers is None:
@@ -629,9 +713,10 @@ class WhisperFlowApp:
                     return
                 self.state = "generating"
                 self.state_msg = tr("status_generating")
-            out = self.llm.generate(request, questions=questions,
-                                    answers=answers, vocab=vocab,
-                                    output_language=output_language)
+            with self.timings.measure("ai"):
+                out = self.llm.generate(request, questions=questions,
+                                        answers=answers, vocab=vocab,
+                                        output_language=output_language)
         except LLMUnavailable as exc:
             self.state_msg = self._model_status(exc)
             self.state = "error"
@@ -662,20 +747,21 @@ class WhisperFlowApp:
     def _deliver(self, raw, text, app_name, profile, send=False):
         # A studio recording is a draft. In an external app, a focus change
         # during inference must never type the result into an unrelated window.
-        copy = self.config.get("copy_only")
-        if self._local_session and not copy:
-            path = "studio"
-        elif copy or self._target_pid is None or frontmost_pid() != self._target_pid:
-            copy_to_clipboard(text)
-            path = "clipboard"
-        else:
-            path = insert(text, **self._typing_opts())
-        if send and path in ("paste", "type") and frontmost_pid() == self._target_pid:
-            press_enter()
+        with self.timings.measure("delivery"):
+            copy = self.config.get("copy_only")
+            if self._local_session and not copy:
+                path = "studio"
+            elif copy or self._target_pid is None or frontmost_pid() != self._target_pid:
+                copy_to_clipboard(text)
+                path = "clipboard"
+            else:
+                path = insert(text, **self._typing_opts())
+            if send and path in ("paste", "type") and frontmost_pid() == self._target_pid:
+                press_enter()
         log("insert", f"path={path} chars={len(text)}")
         self._last_inserted, self._last_insert_path = text, path
         self._last_target = self._target_pid
-        row_id = self.history.add(raw, text, app_name, profile)
+        row_id = self.history.add(raw, text, app_name, profile, self.asr.engine_name)
         self._updates.put(("dirty", None))
         if self._local_session:
             row = self.history.get(row_id)
@@ -804,13 +890,7 @@ class WhisperFlowApp:
     def _build_asr_router(self, local=None):
         c = self.config
         local = local or SenseVoiceEngine()
-        remote = RemoteQwenASRBackend(
-            c.get("qwen_asr_url"), c.get("qwen_asr_model"),
-            connect_timeout=c.get("qwen_asr_connect_timeout"),
-            total_timeout=c.get("qwen_asr_total_timeout"),
-            api_key=(os.environ.get("WHISPERFLOW_QWEN_ASR_API_KEY")
-                     or c.get("qwen_asr_api_key")),
-        )
+        remote = RemoteQwenASRBackend.from_config(c)
         # asr_engine "qwen3" -> remote-primary auto; "sensevoice" -> local-only.
         backend = "auto" if c.get("asr_engine") == "qwen3" else "local"
         return ASRRouter(
@@ -827,16 +907,7 @@ class WhisperFlowApp:
 
     def _build_router(self):
         c = self.config
-        remote = VLLMBackend(
-            c.get("vllm_url"), c.get("vllm_model"),
-            connect_timeout=c.get("vllm_connect_timeout"),
-            ttft_timeout=c.get("vllm_ttft_timeout"),
-            total_timeout=c.get("vllm_total_timeout"),
-            api_key=(os.environ.get("WHISPERFLOW_VLLM_API_KEY")
-                     or c.get("vllm_api_key")),
-            reasoning_effort=c.get("vllm_reasoning_effort"),
-            max_tokens=c.get("vllm_max_tokens"),
-        )
+        remote = VLLMBackend.from_config(c)
         return LLMRouter(
             local=None, remote=remote,
             backend="remote",

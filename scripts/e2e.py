@@ -2,7 +2,7 @@
 
 Generates REAL audio with macOS `say` (TTS -> waveform -> microphone-format
 WAV), runs it through the ACTUAL SenseVoiceSmall model, then through the
-ACTUAL Qwen3.8-Flash-Next-FP8 on the private vLLM endpoint. Prints every stage.
+configured language model on the private vLLM endpoint. Prints every stage.
 
 Usage: .venv/bin/python scripts/e2e.py
 """
@@ -74,16 +74,7 @@ def main() -> int:
     asr.ensure_loaded(progress_cb=lambda m: print(f"[asr] {m}"))
 
     cfg = Config()
-    llm = VLLMBackend(
-        cfg.get("vllm_url"), cfg.get("vllm_model"),
-        connect_timeout=cfg.get("vllm_connect_timeout"),
-        ttft_timeout=cfg.get("vllm_ttft_timeout"),
-        total_timeout=cfg.get("vllm_total_timeout"),
-        api_key=(os.environ.get("WHISPERFLOW_VLLM_API_KEY")
-                 or cfg.get("vllm_api_key")),
-        reasoning_effort=cfg.get("vllm_reasoning_effort"),
-        max_tokens=cfg.get("vllm_max_tokens"),
-    )
+    llm = VLLMBackend.from_config(cfg)
     llm_ok = llm.ping()
     print(f"[llm] reachable={llm_ok}")
 
@@ -132,7 +123,7 @@ def main() -> int:
     if failures:
         print(f"E2E RESULT: FAIL ({failures} clip(s) did not complete ASR + LLM)")
         return 1
-    print("E2E RESULT: OK — real audio -> real SenseVoice -> real Qwen3.8 pipeline works")
+    print("E2E RESULT: OK — real audio -> real SenseVoice -> configured private LLM pipeline works")
     return 0
 
 

@@ -83,7 +83,7 @@ struct MicrophonePage: View {
                             LevelMeter(value:Double(model.meter.envelope))
                         }.frame(width:90,height:11).padding(5).background(.black.opacity(0.85),in:RoundedRectangle(cornerRadius:5))
                     }
-                } else { Text(model.phaseLabel).contentTransition(.interpolate) }
+                } else { PhaseLabel().contentTransition(.interpolate) }
             }.font(model.theme.heading(model.theme == .ink ? 28 : 21,model.zh)).tracking(-0.25)
                 .frame(height:model.theme == .ink ? 37 : 29)
         }.buttonStyle(Press()).disabled(model.activity.busy)

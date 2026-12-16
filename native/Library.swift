@@ -179,6 +179,11 @@ struct DetailPage: View {
             HStack(spacing:8) {
                 Image(systemName:entry.symbol).foregroundStyle(entry.generated ? model.theme.writing : model.theme.accent)
                 Text(entry.app).lineLimit(1)
+                if let engine = entry.engine, !engine.isEmpty {
+                    Text(engine == "qwen3" ? "Qwen3-ASR" : "SenseVoice")
+                        .font(.caption.weight(.medium)).fixedSize()
+                        .padding(.horizontal,8).padding(.vertical,3).background(.quaternary,in:Capsule())
+                }
                 Text("·")
                 Text(entry.date,format:.dateTime.year().month().day().hour().minute())
                 Spacer()
@@ -220,6 +225,7 @@ struct WordsPage: View {
     @State private var query = ""
     @State private var removing: Word?
     @State private var editing: Word?
+    @State private var comparing = false
     @State private var selection = Selection<String>()
     @FocusState private var focus: Bool
     private var words:[Word] {
@@ -241,8 +247,28 @@ struct WordsPage: View {
                 }
             }
             if !selection.active { form }
-            Text(t("Saved terms · \(filtered.count)","已儲存詞彙 · \(filtered.count)"))
-                .font(model.theme.heading(15,model.zh)).padding(.top,selection.active ? 10 : 27).padding(.bottom,11)
+            HStack(spacing:14) {
+                Text(t("Saved terms · \(filtered.count)","已儲存詞彙 · \(filtered.count)"))
+                    .font(model.theme.heading(15,model.zh))
+                Spacer()
+                if !selection.active {
+                    if model.prefs.asr_engine == "qwen3" {
+                        Picker(t("Qwen hints","Qwen 提示"),selection:Binding(
+                            get:{model.prefs.speech_hints},set:{model.set("speech_hints",$0)})) {
+                            Text(t("Smart · 24","智能 · 24")).tag("smart")
+                            Text(t("Extended · 100","擴展 · 100")).tag("all")
+                            Text(t("Off","關閉")).tag("off")
+                        }.fixedSize().help(t("Maximum terms per request","每次辨識嘅提示詞上限"))
+                        Button { comparing = true } label: {
+                            Label(t("Compare","比較提示"),systemImage:"waveform")
+                        }.disabled(model.activity.busy || model.activity.recording)
+                    } else {
+                        Button(t("SenseVoice · After recognition","SenseVoice · 辨識後修正")) {
+                            model.go(.settings,tab:"models")
+                        }.buttonStyle(.link)
+                    }
+                }
+            }.padding(.top,selection.active ? 10 : 24).padding(.bottom,10)
             SelectionBar(selection:$selection,order:ids,copy:{
                 model.copy(selected.map { $0.replacement.isEmpty ? $0.source : $0.source + " → " + $0.replacement }
                     .joined(separator:"\n"))
@@ -262,6 +288,7 @@ struct WordsPage: View {
                 }.padding(.bottom,20)
             }.animation(model.motion,value:filtered)
         }.padding(.horizontal,40)
+            .sheet(isPresented:$comparing) { HintComparison().environmentObject(model) }
             .onChange(of:query) { _,_ in selection.reset() }
             .onChange(of:selection.active) { _,yes in if yes && editing != nil { clearForm() } }
             .alert(t("Remove this term?","移除呢個詞彙？"),isPresented:Binding(get:{removing != nil},set:{if !$0 { removing = nil }}),presenting:removing) { word in
@@ -291,8 +318,9 @@ struct WordsPage: View {
                     ActionLabel(text:editing == nil ? t("Add","新增") : t("Save","儲存"),icon:editing == nil ? "plus" : "checkmark")
                 }.buttonStyle(Press()).disabled(source.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
             }.textFieldStyle(.roundedBorder).controlSize(.large).onSubmit(save)
-            Text(t("Leave the second field blank to improve recognition of a name or term.",
-                   "想加強辨識人名或術語，可以留空第二欄。")).foregroundStyle(.secondary)
+            Text(t("Leave the second field blank for a hint. Filling it in also creates a replacement rule.",
+                   "留空第二欄可以加入提示詞。填埋第二欄就會同時設定替換規則。"))
+                .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         }.padding(21).well(19).padding(.top,14).rise(1)
     }
     private func wordRow(_ term:Word,_ ids:[String]) -> some View {

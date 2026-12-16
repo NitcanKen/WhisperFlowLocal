@@ -4,6 +4,7 @@ import os
 import threading
 
 from . import paths
+from .inference import HINT_MODES, PRESETS
 
 OUTPUT_LANGUAGES = {
     "auto": None,
@@ -38,16 +39,17 @@ DEFAULTS = {
     #                  local SenseVoice fallback + circuit breaker (see asr_router.py).
     #   "sensevoice" = SenseVoice only; the remote is never contacted.
     "asr_engine": "sensevoice",
-    # Optional legacy GB10 recognizer. It is not contacted in SenseVoice mode;
-    # private server GPU capacity is reserved for the Qwen3.8 LLM.
+    # Only used when the user selects a private Qwen3-ASR server.
     "qwen_asr_url": "http://127.0.0.1:8800/v1",
     "qwen_asr_model": "Qwen3-ASR-0.6B",
     # Optional bearer token. WHISPERFLOW_QWEN_ASR_API_KEY takes precedence.
     "qwen_asr_api_key": "",
     # Fast-fail an unreachable box on connect; generous read cap for one-shot
     # transcription so a legitimately-working request is never cut off.
-    "qwen_asr_connect_timeout": 1.0,
-    "qwen_asr_total_timeout": 30.0,
+    "qwen_asr_connect_timeout": 1.5,
+    "qwen_asr_total_timeout": 60.0,
+    "qwen_asr_temperature": 0.0,
+    "speech_hints": "smart",
     "llm_enabled": True,
     # LLM backend selection is fixed to the private remote. A remote failure
     # degrades to deterministic cleanup; the app never constructs Ollama.
@@ -56,14 +58,15 @@ DEFAULTS = {
     "vllm_model": "Qwen3.8-Flash-Next-FP8",
     # Optional bearer token. WHISPERFLOW_VLLM_API_KEY takes precedence.
     "vllm_api_key": "",
-    # Fall back to local if the remote can't connect within this many seconds,
-    # or sends no first token within the TTFT deadline (streaming). A generous
-    # total cap only guards a stream that dribbles forever.
-    "vllm_connect_timeout": 3.0,
-    "vllm_ttft_timeout": 20.0,
-    "vllm_total_timeout": 60.0,
-    # Maximum generated tokens per cleanup, formatting or generation request.
-    "vllm_max_tokens": 1024,
+    # Allow a sleeping remote to load, but fail fast on an unreachable network.
+    "vllm_connect_timeout": 2.0,
+    "vllm_ttft_timeout": 45.0,
+    "vllm_total_timeout": 300.0,
+    "vllm_max_tokens": 4096,
+    "vllm_preset": "auto",
+    "vllm_temperature": 0.2,
+    "vllm_top_p": 0.9,
+    "vllm_top_k": 0,  # zero omits this server-specific extension
     # Reasoning-effort budget for reasoning-capable remotes (e.g. DeepSeek-V4).
     # "none" disables the chain-of-thought — essential for dictation latency:
     # with reasoning on, an utterance can take 6-60 s and the answer arrives in
@@ -72,8 +75,8 @@ DEFAULTS = {
     "vllm_reasoning_effort": "none",
     # After this many consecutive fallbacks, pin to local; re-probe the remote
     # after fallback_cooldown seconds (auto-retry).
-    "fallback_threshold": 3,
-    "fallback_cooldown": 300.0,
+    "fallback_threshold": 2,
+    "fallback_cooldown": 30.0,
     # Formatting profile, chosen from the menu and never overridden:
     #   "Verbatim"   = keep the spoken wording; the LLM only repunctuates,
     #                  drops fillers/stutters and fixes ASR homophones.
@@ -142,6 +145,9 @@ class Config:
                         merged["profile"] = DEFAULTS["profile"]
                     if merged.get("output_language") not in OUTPUT_LANGUAGES:
                         merged["output_language"] = DEFAULTS["output_language"]
+                    for key, choices in (("speech_hints", HINT_MODES), ("vllm_preset", PRESETS)):
+                        if merged[key] not in choices:
+                            merged[key] = DEFAULTS[key]
                     # Per-app rules are gone: the menu choice is authoritative.
                     merged.pop("app_rules", None)
                     self.data = merged

@@ -13,7 +13,8 @@ CREATE TABLE IF NOT EXISTS transcriptions (
     raw TEXT NOT NULL,
     formatted TEXT NOT NULL,
     app TEXT,
-    profile TEXT
+    profile TEXT,
+    engine TEXT NOT NULL DEFAULT ''
 );
 """
 _FILTER = (" WHERE ?1 = '' OR instr(lower(raw), lower(?1)) "
@@ -29,27 +30,31 @@ class History:
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         with self._lock:
             self._conn.execute(_SCHEMA)
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(transcriptions)")}
+            if "engine" not in columns:
+                # Older records have no trustworthy provenance.
+                self._conn.execute("ALTER TABLE transcriptions ADD COLUMN engine TEXT NOT NULL DEFAULT ''")
             self._conn.commit()
 
-    def add(self, raw: str, formatted: str, app: str, profile: str) -> int:
+    def add(self, raw: str, formatted: str, app: str, profile: str, engine: str = "") -> int:
         with self._lock:
             cur = self._conn.execute(
-                "INSERT INTO transcriptions (ts, raw, formatted, app, profile) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (time.time(), raw, formatted, app, profile),
+                "INSERT INTO transcriptions (ts, raw, formatted, app, profile, engine) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (time.time(), raw, formatted, app, profile, engine),
             )
             self._conn.commit()
             return cur.lastrowid
 
     @staticmethod
     def _entry(row):
-        return dict(zip(("id", "ts", "raw", "formatted", "app", "profile"), row))
+        return dict(zip(("id", "ts", "raw", "formatted", "app", "profile", "engine"), row))
 
     def recent(self, limit: int = 10, query: str = "") -> list:
         # INSTR treats punctuation, % and underscores literally.
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, ts, raw, formatted, app, profile FROM transcriptions" + _FILTER + " LIMIT ?2",
+                "SELECT id, ts, raw, formatted, app, profile, engine FROM transcriptions" + _FILTER + " LIMIT ?2",
                 (query.strip(), limit),
             ).fetchall()
         return [self._entry(row) for row in rows]
@@ -65,7 +70,7 @@ class History:
         args = (json.dumps([i for i in ids if type(i) is int and i > 0]),)
         with self._lock, self._conn:
             rows = self._conn.execute(
-                "SELECT id, ts, raw, formatted, app, profile FROM transcriptions" +
+                "SELECT id, ts, raw, formatted, app, profile, engine FROM transcriptions" +
                 _CHOSEN + " ORDER BY ts DESC, id DESC", args).fetchall()
             if remove:
                 self._conn.execute("DELETE FROM transcriptions" + _CHOSEN, args)
@@ -74,13 +79,13 @@ class History:
     def restore(self, rows):
         with self._lock, self._conn:
             self._conn.executemany(
-                "INSERT INTO transcriptions (id, ts, raw, formatted, app, profile) "
-                "VALUES (:id, :ts, :raw, :formatted, :app, :profile)", rows)
+                "INSERT INTO transcriptions (id, ts, raw, formatted, app, profile, engine) "
+                "VALUES (:id, :ts, :raw, :formatted, :app, :profile, :engine)", rows)
 
     def get(self, entry_id: int):
         with self._lock:
             row = self._conn.execute(
-                "SELECT id, ts, raw, formatted, app, profile FROM transcriptions WHERE id = ?",
+                "SELECT id, ts, raw, formatted, app, profile, engine FROM transcriptions WHERE id = ?",
                 (entry_id,),
             ).fetchone()
         return self._entry(row) if row else None
