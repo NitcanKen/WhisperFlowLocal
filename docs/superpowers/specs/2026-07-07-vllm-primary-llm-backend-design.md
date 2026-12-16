@@ -1,7 +1,8 @@
 # Remote vLLM primary LLM backend with local Ollama fallback — Design
 
 Date: 2026-07-07
-Status: Approved (design), ready for implementation
+Status: Historical design. The app now uses remote-only inference for the LLM.
+See [the current specification](../../../SPEC.md) for failure handling.
 
 ## 1. Context & motivation
 
@@ -212,7 +213,7 @@ menu only toggles `llm_backend`.
   entries (the "AI Model" children) are printed for verification.
 - `tests/test_llm_router.py`, `tests/test_vllm_backend.py` — new.
 - `scripts/itest_vllm_live.py` — new.
-- `SPEC.md` (§1 tech stack, §C LLM) + `CLAUDE.md` — one-line note that the LLM
+- `SPEC.md` (§1 tech stack, §C LLM) — one-line note that the LLM
   layer is remote-primary (vLLM/OpenAI) with local Ollama fallback + breaker.
 
 ## 12. Acceptance criteria
@@ -257,7 +258,7 @@ menu only toggles `llm_backend`.
 - **Completeness (anti-laziness).** Implement the entire §11 scope and all AC1–AC8.
   Do not finish ~80% and list the remainder as TODO/gaps as if that were delivery.
   Stop early only on a genuine blocker.
-- **Conventions.** Follow `CLAUDE.md`: no mocks in product code, thinking off,
+- **Conventions.** No mocks in product code, thinking off,
   guarded edit-list for Clean, all LLM work off the AppKit main thread.
 
 ## 14. Verification & stopping rules

@@ -10,6 +10,7 @@ import math
 import time
 
 import pyperclip
+import Quartz
 from pynput.keyboard import Controller, Key
 
 from .permissions import accessibility_trusted
@@ -93,7 +94,32 @@ def _paste_once() -> None:
         _kb.release("v")
 
 
-def typewrite(text: str, cps: float = TYPING_CPS,
+def _post_character(char: str) -> None:
+    """Send literal text even when the target is using a Chinese input method."""
+    # pynput.type uses physical keys for characters on the keyboard layout.
+    # Sucheng consumes those letters, spaces and digits as candidate input.
+    # Use the same Unicode override for *every* character, on both events.
+    units = 2 if ord(char) > 0xFFFF else 1  # Quartz counts UTF-16 code units
+    down = Quartz.CGEventCreateKeyboardEvent(None, 0, True)
+    up = Quartz.CGEventCreateKeyboardEvent(None, 0, False)
+    if down is None or up is None:
+        raise RuntimeError("macOS could not create a text event")
+    for event in (down, up):
+        Quartz.CGEventSetFlags(event, 0)
+        Quartz.CGEventKeyboardSetUnicodeString(event, units, char)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+
+
+class _PartialTyping(Exception):
+    """A prefix landed and pasting the suffix also failed."""
+
+    def __init__(self, remaining: str):
+        super().__init__("Typing interrupted")
+        self.remaining = remaining
+
+
+def typewrite(text: str, cps: float | None = TYPING_CPS,
               restore_clipboard: bool = True) -> bool:
     """Insert `text` as a fast burst of keystrokes, so it lands the way typing
     does instead of appearing all at once.
@@ -104,12 +130,12 @@ def typewrite(text: str, cps: float = TYPING_CPS,
     staged ONCE with "\n" and left untouched for the whole animation, so the
     target app can only ever read the newline we meant.
 
-    Returns False without typing anything when the effect can't be delivered
-    safely, leaving insert() to fall back to a plain paste.
+    False means no prefix was posted. On partial failure, paste the suffix
+    or raise _PartialTyping so insert() can leave it on the clipboard.
     """
     if not text or any(c in text for c in _UNTYPABLE):
         return False
-    chunk, delay = typing_plan(len(text), cps=cps)
+    chunk, delay = typing_plan(len(text), cps=cps) if cps is not None else (1, 0)
     previous = None
     staged = False
     if "\n" in text:
@@ -126,29 +152,24 @@ def typewrite(text: str, cps: float = TYPING_CPS,
         time.sleep(0.08)  # let the pasteboard settle before the first ⌘V
     typed = 0
     try:
-        while typed < len(text):
-            if text[typed] == "\n":
+        for char in text:
+            if char == "\n":
                 _paste_once()
-                typed += 1
+            else:
+                _post_character(char)
+            typed += 1
+            if char == "\n":
                 time.sleep(max(delay, 0.04))
-                continue
-            stop = text.find("\n", typed, typed + chunk)
-            stop = typed + chunk if stop == -1 else stop
-            piece = text[typed:stop]
-            _kb.type(piece)
-            typed += len(piece)
-            if typed < len(text):
+            elif delay and typed % chunk == 0 and typed < len(text):
                 time.sleep(delay)
         return True
-    except Exception:
-        # Never let a half-typed insert be retried as a whole one — that would
-        # duplicate the text. Finish the remainder here, or report progress.
+    except Exception as exc:
+        if not typed:
+            return False
         rest = text[typed:]
-        if not rest:
+        if not rest or paste_text(rest, restore_clipboard=restore_clipboard and not staged):
             return True
-        if paste_text(rest, restore_clipboard=False):
-            return True
-        return typed > 0
+        raise _PartialTyping(rest) from exc
     finally:
         if staged and previous is not None:
             try:
@@ -158,12 +179,8 @@ def typewrite(text: str, cps: float = TYPING_CPS,
 
 
 def type_text(text: str) -> bool:
-    """Fallback: synthesize keystrokes directly (slower, but no pasteboard)."""
-    try:
-        _kb.type(text)
-        return True
-    except Exception:
-        return False
+    """Direct-typing fallback, with the same literal events and no pacing."""
+    return typewrite(text, cps=None)
 
 
 def insert(text: str, copy_only: bool = False, typing: bool = False,
@@ -176,12 +193,17 @@ def insert(text: str, copy_only: bool = False, typing: bool = False,
         # otherwise the transcript would be lost entirely.
         copy_to_clipboard(text)
         return path
-    if typing and typewrite(text, cps=cps):
-        return "type"
-    if paste_text(text):
-        return "paste"
-    if type_text(text):
-        return "type"
+    try:
+        if typing and typewrite(text, cps=cps):
+            return "type"
+        if paste_text(text):
+            return "paste"
+        if type_text(text):
+            return "type"
+    except _PartialTyping as exc:
+        # The user can paste the suffix once. A "type" result here would
+        # also let the caller press Enter on an incomplete message.
+        text = exc.remaining
     copy_to_clipboard(text)
     return "clipboard"
 

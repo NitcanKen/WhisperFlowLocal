@@ -45,12 +45,18 @@ class LLMRouter:
     def propose_cleanup(self, text, vocab=None):
         return self._dispatch("propose_cleanup", text, vocab=vocab)
 
-    def plan_generation(self, request, vocab=None):
-        return self._dispatch("plan_generation", request, vocab=vocab)
+    def translate(self, text, language, profile="Verbatim", vocab=None):
+        return self._dispatch("translate", text, language, profile=profile, vocab=vocab)
 
-    def generate(self, request, questions=None, answers=None, vocab=None):
+    def plan_generation(self, request, vocab=None, output_language="auto"):
+        options = {} if output_language == "auto" else {"output_language": output_language}
+        return self._dispatch("plan_generation", request, vocab=vocab, **options)
+
+    def generate(self, request, questions=None, answers=None, vocab=None,
+                 output_language="auto"):
+        options = {} if output_language == "auto" else {"output_language": output_language}
         return self._dispatch("generate", request, questions=questions,
-                              answers=answers, vocab=vocab)
+                              answers=answers, vocab=vocab, **options)
 
     def ping(self):
         if self.backend == "remote":

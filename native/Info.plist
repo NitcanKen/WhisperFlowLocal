@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>WhisperFlow</string>
+    <key>CFBundleDisplayName</key><string>WhisperFlow</string>
+    <key>CFBundleIdentifier</key><string>com.whisperflow.local.studio</string>
+    <key>CFBundleExecutable</key><string>WhisperFlow</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>WhisperFlow records audio for dictation and writing. Remote recognition uses your configured server.</string>
+</dict>
+</plist>

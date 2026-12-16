@@ -7,6 +7,17 @@ English; only displayed text is translated.
 
 # key: (English, zh-HK)
 S = {
+    "studio_word_conflict": ("That term already exists or has changed.", "呢個詞彙已存在或已變更。"),
+    "studio_key_conflict": ("Shortcut conflict. Try a different combination.", "快捷鍵有衝突，請試其他組合。"),
+    "studio_save_failed": ("Couldn’t save settings.", "未能儲存設定。"),
+    "studio_offline": ("Using local cleanup. Check the AI connection in Settings → Models.",
+                       "已用本機清理文字。可到「設定 → 模型」檢查 AI 連線。"),
+    "studio_no_ai": ("Couldn’t generate text. Check the AI connection in Settings → Models.",
+                     "未能生成文字。請到「設定 → 模型」檢查 AI 連線。"),
+    "studio_too_long": ("Output limit reached. Try a shorter request.",
+                        "內容超出長度限制，請試下縮短要求。"),
+    "studio_vocab_saved": ("Vocabulary updated", "詞彙庫已更新"),
+    "studio_vocab_same": ("Vocabulary unchanged", "詞彙庫冇變更"),
     "status_starting": ("Starting…", "啟動中…"),
     "status_loading_model": (
         "Loading SenseVoiceSmall (downloads on first run)…",
@@ -53,6 +64,12 @@ S = {
     ),
     "status_inserted_via": ("Inserted", "已插入"),
     "status_formatting": ("Formatting", "格式化中"),
+    "status_translating": ("Translating into {language}…", "翻譯成{language}中…"),
+    "status_translation_failed": (
+        "Translation failed — original saved in History; nothing inserted.",
+        "翻譯失敗 — 原文已存入歷史記錄，未貼上。",
+    ),
+    "notify_translation_failed_title": ("Translation unavailable", "未能完成翻譯"),
     "status_llm_off_raw": (
         "LLM off ({err}) — inserted raw transcript.",
         "LLM 未能使用（{err}）— 已插入原始轉寫。",
@@ -60,6 +77,11 @@ S = {
     "menu_toggle": ("Start/Stop Recording (hands-free)", "開始／停止錄音（免持）"),
     "menu_profile": ("Formatting Mode", "格式化模式"),
     "menu_language": ("ASR Language", "辨識語言"),
+    "menu_output_language": ("Output Language", "輸出語言"),
+    "output_language_auto": ("Same as speech (default)", "跟隨語音（預設）"),
+    "output_language_en": ("English", "英文"),
+    "output_language_zh-Hant": ("Traditional Chinese", "繁體中文"),
+    "output_language_zh-Hans": ("Simplified Chinese", "簡體中文"),
     "menu_engine": ("ASR Engine", "辨識引擎"),
     "engine_sensevoice": ("SenseVoice — local", "SenseVoice — 本地"),
     "engine_qwen3": (
@@ -92,11 +114,11 @@ S = {
         "Remote Qwen3-ASR reachable again.",
         "遠端 Qwen3-ASR 恢復連接。",
     ),
-    "menu_llm": ("AI Cleanup (GB10)", "AI 清理（GB10）"),
+    "menu_llm": ("AI Cleanup (remote)", "AI 清理（遠端）"),
     "menu_model": ("AI Model", "AI 模型"),
     "model_remote": (
-        "Qwen3.6-35B-A3B — GB10 only",
-        "Qwen3.6-35B-A3B — 只用 GB10",
+        "{model} — remote only",
+        "{model} — 只用遠端",
     ),
     "model_auto": (
         "Qwen3.6-35B — remote (auto-fallback)",
@@ -202,8 +224,8 @@ S = {
         "自動貼上需要「輔助使用」權限。喺選單 → 權限與設定 授權後重開 app。",
     ),
     "notify_llm_unavailable_title": (
-        "GB10 AI unavailable",
-        "GB10 AI 未能連接",
+        "Remote AI unavailable",
+        "遠端 AI 未能連接",
     ),
     "notify_mic_title": ("Microphone error", "麥克風錯誤"),
     "notify_mic_body": (
@@ -264,7 +286,7 @@ def is_chinese() -> bool:
     return _ZH
 
 
-def tr(key: str, **kwargs) -> str:
+def tr(key: str, /, **kwargs) -> str:
     pair = S.get(key)
     if pair is None:
         return key

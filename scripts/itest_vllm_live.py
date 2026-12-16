@@ -1,7 +1,7 @@
 #!/usr/bin/env python
-"""Live check for the GB10-only vLLM backend.
+"""Live check for the remote-only vLLM backend.
 
-Part A: a REAL Qwen3.6-35B-A3B round-trip through VLLMBackend (a Clean edit list
+Part A: a REAL Qwen3.8-Flash-Next-FP8 round-trip through VLLMBackend (a Clean edit list
 and a longer Email profile — the latter proves a long generation is not cut off
 at the 1 s TTFT gate). If the remote is unreachable in this environment it is
 reported explicitly and Part A is skipped — never faked.
@@ -50,10 +50,11 @@ def main():
         api_key=(os.environ.get("WHISPERFLOW_VLLM_API_KEY")
                  or cfg.get("vllm_api_key")),
         reasoning_effort=cfg.get("vllm_reasoning_effort"),
+        max_tokens=cfg.get("vllm_max_tokens"),
     )
 
     # ---- Part A: real Qwen3.8 via vLLM -------------------------------------
-    print("[Part A] Remote Qwen3.6-35B-A3B via GB10 vLLM (real):")
+    print("[Part A] Remote Qwen3.8-Flash-Next-FP8 via private vLLM (real):")
     if not remote.ping():
         print(f"  remote UNREACHABLE at {cfg.get('vllm_url')} in this "
               f"environment — skipping Part A (not faked).\n")

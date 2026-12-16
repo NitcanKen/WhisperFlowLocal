@@ -3,7 +3,7 @@
 
 Measures wall time from *recording stop* to *text output complete*:
   save_wav -> ASR -> dictionary/hotwords -> voice commands
-  -> LLM formatting (GB10 vLLM, default profile) -> insertion (test sink =
+  -> LLM formatting (private vLLM, default profile) -> insertion (test sink =
   clipboard-only path, so no window focus is needed).
 
 Models are warmed (one throwaway run per configuration) before timing.
@@ -112,9 +112,10 @@ def main():
         api_key=(os.environ.get("WHISPERFLOW_VLLM_API_KEY")
                  or cfg.get("vllm_api_key")),
         reasoning_effort=cfg.get("vllm_reasoning_effort"),
+        max_tokens=cfg.get("vllm_max_tokens"),
     )
     if not llm.ping():
-        print("WARNING: GB10 vLLM unreachable — deterministic cleanup remains")
+        print("WARNING: private vLLM unreachable — deterministic cleanup remains")
 
     rows = []
     for engine_name in args.engines.split(","):

@@ -1,167 +1,148 @@
-# WhisperFlow-Local
+# WhisperFlow Local
 
-Private self-hosted **Cantonese-English dictation** for macOS (Apple Silicon).
-Hold a key, speak in 廣東話, English, or 中英夾雜 — the transcript is cleaned up
-by models on the user's GB10 and pasted into whatever app you're using. No
-third-party cloud service is used.
+**Cantonese and English dictation for Apple Silicon Macs.** Hold Right Option,
+say 「聽日開會，個 project deadline 係 Friday」 and release to type at the
+cursor. Open Studio when you want to review a draft before inserting it.
 
-- **ASR**: `Qwen3-ASR-0.6B` on the private GB10 is primary;
-  SenseVoiceSmall remains the on-Mac ASR fallback.
-- **AI cleanup**: `Qwen3.6-35B-A3B` through the GB10's OpenAI-compatible vLLM API
-  (thinking disabled). Ollama is not used.
-- **Everything else**: native menu-bar app (rumps), global hotkeys (pynput),
-  clipboard-paste insertion, two formatting modes, content generation, custom dictionary,
-  voice commands, SQLite history, launch-at-login.
+![WhisperFlow Studio in Prism with Cantonese and English sample entries](docs/images/prism.jpg)
 
-## Requirements
+**[Install](#install) · [First recording](#first-recording) · [Models and privacy](#models-and-privacy) · [Shortcuts](#shortcuts) · [Development](#development)**
 
-- macOS on Apple Silicon (built and tested on M4, 16 GB RAM)
-- Python 3.11+ (`brew install python@3.11`)
-- Tailscale connectivity to the private GB10 (`127.0.0.1`)
+## Choose how to write
 
-## Install & run
+| Mode | What happens |
+| --- | --- |
+| Verbatim · 原文口語 | Keeps spoken wording and language switches. Optional cleanup handles punctuation, fillers and recognition errors. |
+| Structured · 書面結構化 | Uses the language model to turn a spoken draft into organized writing. |
+| Write · 生成 | Takes a spoken brief and writes a new draft. Answer up to two questions or press Esc to continue with the answers so far. |
 
-```bash
+**Speech** controls recognition. **Output** controls the written language.
+Choose **Same as speech** to keep mixed Cantonese and English, or select
+English, Traditional Chinese or Simplified Chinese for translation. Change
+the interface language separately in Settings → General.
+
+## Install
+
+Use macOS 14 or later on Apple Silicon, Python 3.11 and Xcode 26 or Command
+Line Tools with the macOS 26 SDK. From the repository root, run
+
+```sh
 python3.11 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-scripts/make_app.sh        # builds ~/Applications/WhisperFlow-Local.app
+.venv/bin/python -m pip install -r requirements.txt
+scripts/make_app.sh
 open ~/Applications/WhisperFlow-Local.app
 ```
 
-Double-click **WhisperFlow-Local** in `~/Applications` from now on — no
-terminal needed. (Launching via the app also means macOS attributes the
-Microphone / Accessibility / Input Monitoring permissions to
-"WhisperFlow-Local" itself, granted once, regardless of terminal.)
+The launcher uses this checkout and virtual environment. Keep both in place.
+SenseVoiceSmall downloads on first use and is cached locally. Allow about
+1 GB for the speech model in addition to the Python dependencies.
 
-Dev mode alternative: `.venv/bin/python -m whisperflow_local`
+## First recording
 
-**UI language**: menus, dialogs and notifications follow your macOS
-language automatically (English / 廣東話 zh-HK); override in
-設定 → 介面語言. **Punctuation**: toggle output punctuation on/off in
-設定 → 標點符號.
+1. Open **Settings → Access**. Grant Microphone for recording, Input Monitoring
+   for global shortcuts and Accessibility for direct insertion. Reopen the app
+   after changing macOS permissions.
+2. For a local first run, choose **SenseVoice**, turn **AI cleanup** off in
+   **Settings → Models** and use **Verbatim** with **Same as speech**.
+3. In Studio, click the microphone, speak a sentence and click again.
+   Compare the original and result, then copy the text or insert it into
+   the previous app.
+4. Try holding **Right Option** in a blank TextEdit document. A shortcut
+   recording goes directly to the original app. If focus changes, WhisperFlow
+   copies the result to the clipboard.
 
-If the remote ASR is unavailable, SenseVoiceSmall (~1 GB) downloads on first
-fallback and is cached under `~/.cache/modelscope`.
+Closing the window leaves dictation available. Use the menu-bar waveform or
+Dock icon to reopen Studio.
 
-## Private GB10 models
+## Make Studio yours
 
-WhisperFlow is configured for the user's private GB10 by editing:
+Click the palette beside Settings to switch themes. **Prism** uses a Metal
+orb and waveform. **Ink** places the microphone in a sun above water that
+responds to speech. **Tape** pairs a physical record button with spinning
+reels and a segmented level meter.
 
-`~/Library/Application Support/WhisperFlow-Local/config.json`
+| Ink · 紙墨 | Tape · 盤帶 |
+| --- | --- |
+| ![Ink landscape and sun microphone](docs/images/ink.jpg) | ![Tape deck during recording](docs/images/tape.jpg) |
 
-Only the keys you want to override are required:
+All three support light, dark and system appearance. Reduce Motion keeps
+the level and timer visible. Screenshots use sample entries.
 
-```json
-{
-  "llm_backend": "remote",
-  "vllm_url": "http://127.0.0.1:8090/v1",
-  "vllm_model": "Qwen3.6-35B-A3B",
-  "vllm_api_key": "",
-  "asr_engine": "qwen3",
-  "qwen_asr_url": "http://127.0.0.1:8800/v1",
-  "qwen_asr_model": "Qwen3-ASR-0.6B",
-  "qwen_asr_api_key": ""
-}
-```
+In **General**, choose clipboard-only delivery, paste in one step or adjust
+the typing effect from 1 to 500 characters per second. In **Vocabulary**,
+leave the replacement blank for a recognition hint or add a correction such
+as `whisper flow → WhisperFlow`.
 
-Bearer tokens are optional. Prefer the `WHISPERFLOW_VLLM_API_KEY` and
-`WHISPERFLOW_QWEN_ASR_API_KEY` environment variables when your launch method
-supports them; otherwise the matching config values are stored in a user-only
-file (`0600`). Use TLS or a trusted private network for any non-local endpoint.
-
-## Grant permissions (one time)
-
-The app opens these panes for you on first run. In
-**System Settings → Privacy & Security**, enable your terminal (or Python)
-under:
-
-1. **Microphone** — to record your speech
-2. **Accessibility** — to paste text into other apps (synthesized ⌘V)
-3. **Input Monitoring** — to detect the global push-to-talk key
-
-Restart the app after granting.
-
-## Use it
+## Shortcuts
 
 | Action | Default |
 | --- | --- |
-| Push-to-talk | **hold Right Option**, speak, release |
-| Hands-free toggle | **⌘⇧D** to start, again to stop |
-| Formatting mode | menu → Formatting Mode (原文口語 Verbatim / 書面結構化 Structured) |
-| Language | menu → Language (Auto / Cantonese / English / Mixed) |
-| Content generation | **hold Shift + Right Option**, speak a request, release |
-| History | menu → History (click an entry to re-insert) |
+| Dictate | Hold Right Option |
+| Write from a spoken brief | Hold Shift + Right Option |
+| Start or finish hands-free recording | ⌘⇧D |
+| Studio, History, Vocabulary, Settings | ⌘1 through ⌘4 |
+| Settings | ⌘, |
+| Hide window or quit | ⌘W or ⌘Q |
 
-**Voice commands** (spoken, not typed): "new line", "new paragraph" (新段落),
-"press enter" / 發送 at the end, "scratch that" / 當我冇講過 to undo the last
-dictation, "all caps …".
+Rebind recording controls in **Settings → Shortcuts**. You can disable Write
+and hands-free shortcuts independently.
 
-**Formatting modes**: *Verbatim* keeps your spoken wording and only fixes
-punctuation, drops fillers/stutters and corrects ASR homophone slips — a guard
-makes it impossible for the model to translate, reorder or summarise you.
-*Structured* understands the whole utterance and re-emits it as structured
-written Chinese, resolving self-corrections ("坐 89X… 唔係，268") to what you
-finally meant.
+In History or Vocabulary, choose **Select** or ⌘-click rows. ⇧-click selects
+a range. Outside text fields, ⌘A selects all matching results across pages,
+⌘C copies them in display order and Delete asks for confirmation. Change the
+search to clear the selection. Use **Undo** or ⌘Z while the deletion notice
+is visible. **Clear History** permanently clears the entire library.
 
-**Content generation**: hold Shift + Right Option and say what you want written
-("draft an email to Lulu saying…"). The result is pasted where you are typing.
-If the request is ambiguous the recording pill becomes a small panel asking at
-most two questions — click an option or press 1-3, Esc to cancel.
+## Models and privacy
 
-**Custom dictionary**: Settings → Edit Dictionary — fix names and jargon
-(e.g. `"kenny" → "Ken Ng"`).
+**Speech recognition is local by default. AI cleanup is enabled by default**
+and sends text to the configured private language model. For local dictation
+after model download, use the settings in [First recording](#first-recording).
 
-## Manual end-to-end checklist
+| Feature | Where data goes |
+| --- | --- |
+| SenseVoice | Audio stays on the Mac. |
+| Optional Qwen3-ASR | Audio goes to the selected transcription server. Local SenseVoice is the fallback. |
+| AI cleanup, translation and Write | The private vLLM server receives text and relevant vocabulary. Translation and Write use it even when cleanup is off. |
+| Find models | Requests the server catalogue with the configured credential. No recording or transcript is included. |
 
-1. Start the app: `.venv/bin/python -m whisperflow_local` → 🎤 appears in the
-   menu bar; wait until the status line says **Ready**.
-2. Click into any text field (Notes, a browser, Messages…).
-3. **Hold Right Option** and say: 「我聽日要開會，個 project deadline 係 Friday」
-4. Release. You hear the stop cue, the icon shows ✍️ then ✨, and the cleaned
-   text pastes at your cursor — Cantonese and English both intact.
-5. Say "scratch that" to delete it; say "… press enter" to auto-send in a chat app.
-6. Stop or disconnect the GB10 and dictate again → deterministic cleanup/raw
-   text still pastes; local Ollama is never contacted.
+Open **Settings → Models → Configure** for the relevant service. Enter a
+trusted base URL including `/v1`, an API key if needed and the model ID.
+Choose **Find models** to browse available IDs or enter one manually while
+offline. Advanced controls cover timeouts, output limits and ASR fallback.
+Save applies changes to the next recording. Remote speech recognition
+requires explicitly selecting Qwen3-ASR.
 
-## Verify the pipeline without the mic
+The default language endpoint is `http://127.0.0.1:18804/v1`. Supply your
+own compatible service or follow the [SSH tunnel guide](docs/private-inference.md).
+Use HTTPS or a trusted encrypted tunnel. If AI is unreachable, same-language
+dictation falls back to local cleanup. Failed translation or generation
+inserts nothing. A failed translation leaves the original in History.
 
-```bash
-.venv/bin/python scripts/e2e.py   # real TTS audio -> real ASR -> real LLM
-.venv/bin/python -m pytest tests/ # unit tests
+### Local storage
+
+WhisperFlow stores data under `~/Library/Application Support/WhisperFlow-Local/`.
+
+- `config.json` contains preferences and any saved API keys in plain text
+  with owner-only permissions (`0600`). The editor never displays a saved key.
+  Launch-time `WHISPERFLOW_VLLM_API_KEY` and `WHISPERFLOW_QWEN_ASR_API_KEY`
+  take precedence and lock the corresponding key and server controls.
+- `history.sqlite3` holds transcripts and results. Clearing History leaves
+  `app.log` and `last_recording.wav` intact. Both may contain private speech.
+  Keep these files out of issue reports and commits.
+
+## Development
+
+Relaunch after editing Python or Swift. The launcher rebuilds the native UI
+when needed. Rebuild the launcher only after moving the checkout or changing
+the bundle, since macOS may reset its permissions.
+
+```sh
+scripts/check.sh                         # Python tests and SwiftUI bridge self-test
+.venv/bin/python scripts/itest_studio.py # Native desktop interactions in a temporary home
+.venv/bin/python scripts/e2e.py          # Synthesized speech and real inference
 ```
 
-## Optional: build a standalone .app
-
-```bash
-scripts/build_app.sh   # produces dist/WhisperFlow-Local.app (unsigned)
-```
-
-## Troubleshooting
-
-**Sound cues play, ASR runs, but no text appears** — this is the
-Accessibility permission missing. Input Monitoring makes the hotkey work,
-but *synthesizing* the ⌘V keystroke needs Accessibility; without it macOS
-silently drops the paste. The app now detects this: your text is **copied
-to the clipboard** (just press ⌘V) and a notification explains. For
-auto-paste: System Settings → Privacy & Security → **Accessibility** →
-enable your terminal (the exact app you launch from — Terminal, iTerm,
-VS Code…), then **restart the app**. Menu → *Permissions & Setup…* shows a
-live ✅/❌ status for each permission.
-
-Every dictation is also written to
-`~/Library/Application Support/WhisperFlow-Local/app.log`
-(stages: audio → asr → insert) so you can always see what was heard and
-where the text went.
-
-**The waveform HUD** — while recording, a native macOS pill (blur/vibrancy,
-like the system dictation indicator) floats above the Dock showing your live
-waveform; it shimmers while transcribing and fades out when done. Preview it
-any time without dictating: `.venv/bin/python scripts/overlay_demo.py`
-
-## Privacy
-
-Audio is sent only to the private GB10 ASR endpoint, and transcripts are sent
-only to the private GB10 LLM endpoint over Tailscale. Local Ollama and
-third-party cloud APIs are not used; no telemetry is included. History lives in
-`~/Library/Application Support/WhisperFlow-Local/history.sqlite3` — clear it any
-time from the menu.
+The last command requires a working private language server and sends test
+text to it. Verify physical shortcuts and insertion separately in a disposable
+document. See the [product specification](SPEC.md) and [repository guide](AGENTS.md).

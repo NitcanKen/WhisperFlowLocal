@@ -1,5 +1,8 @@
 """Tests for the insert-path decision (Accessibility-aware degradation)
 and the waveform HUD's pure geometry helpers."""
+import Quartz
+from pynput.keyboard import _darwin
+
 import whisperflow_local.injector as injector
 from whisperflow_local.injector import TYPING_MAX_SECONDS, decide_path, typing_plan
 from whisperflow_local.overlay import (
@@ -78,18 +81,29 @@ def test_typewrite_declines_tabs_and_carriage_returns():
     assert injector.typewrite("") is False
 
 
-def test_typewrite_sends_every_character_in_order(monkeypatch):
-    sent = []
-    monkeypatch.setattr(injector._kb, "type", sent.append)
+def test_typewrite_posts_literal_unicode_across_script_changes(monkeypatch):
+    # Inspect real Quartz events. Capture both posting APIs so a regression
+    # to layout-based pynput typing will fail without typing into the desktop.
+    events = []
+    for module in (Quartz, _darwin):
+        monkeypatch.setattr(module, "CGEventPost", lambda tap, event: events.append(event))
     monkeypatch.setattr(injector.time, "sleep", lambda _s: None)
-    assert injector.typewrite("你好，world!") is True
-    assert "".join(sent) == "你好，world!"
+    phrase = "𠵱家 check API v2，睇下 deploy 完未？🙂"
+    assert injector.typewrite(phrase) is True
+    assert [Quartz.CGEventGetType(e) for e in events] == [
+        Quartz.kCGEventKeyDown, Quartz.kCGEventKeyUp] * len(phrase)
+    # A mapped letter/digit/space would feed the active Sucheng composition.
+    assert len({Quartz.CGEventGetIntegerValueField(e, Quartz.kCGKeyboardEventKeycode)
+                for e in events}) == 1
+    for stroke in (events[::2], events[1::2]):
+        assert "".join(Quartz.CGEventKeyboardGetUnicodeString(e, 2, None, None)[1]
+                       for e in stroke) == phrase
 
 
 def test_typewrite_pastes_newlines_from_a_pasteboard_staged_once(monkeypatch):
     events = []
     copies = []
-    monkeypatch.setattr(injector._kb, "type", lambda t: events.append(t))
+    monkeypatch.setattr(injector, "_post_character", events.append)
     monkeypatch.setattr(injector, "_paste_once", lambda: events.append("\n"))
     monkeypatch.setattr(injector.pyperclip, "paste", lambda: "old")
     monkeypatch.setattr(injector.pyperclip, "copy", copies.append)
@@ -109,13 +123,31 @@ def test_typewrite_finishes_a_failed_insert_instead_of_duplicating(monkeypatch):
             raise RuntimeError("event tap died")
         typed.append(piece)
 
-    monkeypatch.setattr(injector._kb, "type", explode)
+    monkeypatch.setattr(injector, "_post_character", explode)
     monkeypatch.setattr(injector, "paste_text",
                         lambda t, restore_clipboard=True: pasted.append(t) or True)
     monkeypatch.setattr(injector.time, "sleep", lambda _s: None)
-    assert injector.typewrite("abcdef") is True
+    phrase = "中英 check API v2。" * 20  # failure inside a multi-character burst
+    assert injector.typewrite(phrase) is True
     # The remainder is pasted once; insert() must not re-run the whole text.
-    assert "".join(typed) + pasted[0] == "abcdef"
+    assert pasted == [phrase[2:]]
+    assert "".join(typed) + pasted[0] == phrase
+
+
+def test_partial_typing_and_failed_paste_leave_suffix_for_manual_paste(monkeypatch):
+    copied = []
+
+    def stop_at_space(char):
+        if char == " ":
+            raise RuntimeError("event creation failed")
+
+    monkeypatch.setattr(injector, "accessibility_trusted", lambda: True)
+    monkeypatch.setattr(injector, "_post_character", stop_at_space)
+    monkeypatch.setattr(injector, "paste_text", lambda *a, **kw: False)
+    monkeypatch.setattr(injector, "copy_to_clipboard", copied.append)
+    monkeypatch.setattr(injector.time, "sleep", lambda _s: None)
+    assert injector.insert("試下 API v2", typing=True) == "clipboard"
+    assert copied == [" API v2"]
 
 
 # ---------------------------------------------------- waveform helpers (A4)

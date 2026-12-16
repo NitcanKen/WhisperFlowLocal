@@ -1,30 +1,26 @@
 #!/bin/bash
-# Build an unsigned standalone WhisperFlow-Local.app with pyinstaller.
+# Build a local, ad-hoc signed standalone WhisperFlow-Local.app with pyinstaller.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-.venv/bin/pip install pyinstaller >/dev/null
-
+scripts/build_ui.sh
+.venv/bin/python -m pip install pyinstaller
+printf 'from whisperflow_local.app import main\nmain()\n' > build/studio_launcher.py
 .venv/bin/pyinstaller \
   --windowed \
   --name "WhisperFlow-Local" \
   --osx-bundle-identifier com.whisperflow.local \
+  --icon scripts/AppIcon.icns \
+  --add-binary 'build/WhisperFlowUI.dylib:.' \
   --collect-all funasr \
   --collect-all modelscope \
   --hidden-import whisperflow_local \
   --paths . \
-  launcher.py 2>/dev/null || {
-    # Generate the tiny launcher on first use, then retry once.
-    printf 'from whisperflow_local.app import main\nmain()\n' > launcher.py
-    .venv/bin/pyinstaller \
-      --windowed \
-      --name "WhisperFlow-Local" \
-      --osx-bundle-identifier com.whisperflow.local \
-      --collect-all funasr \
-      --collect-all modelscope \
-      --hidden-import whisperflow_local \
-      --paths . \
-      launcher.py
-  }
+  build/studio_launcher.py
 
-echo "Built: dist/WhisperFlow-Local.app (unsigned local build)"
+app=dist/WhisperFlow-Local.app
+description="$(plutil -extract NSMicrophoneUsageDescription raw native/Info.plist)"
+plutil -replace NSMicrophoneUsageDescription -string "$description" "$app/Contents/Info.plist"
+plutil -replace LSMinimumSystemVersion -string "14.0" "$app/Contents/Info.plist"
+codesign --force -s - "$app"
+echo "Built: $app (ad-hoc signed local build)"

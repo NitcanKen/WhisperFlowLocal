@@ -1,38 +1,42 @@
 # WhisperFlow-Local — Full Product Specification (source of truth)
 
-A **complete**, 100% local, offline Cantonese-English dictation app for macOS (Apple Silicon,
-16GB RAM) — a full local clone of WhisperFlow / Wispr Flow. This document is the single source
+A private, self-hosted Cantonese-English dictation app for macOS (Apple Silicon,
+16GB RAM). This document is the single source
 of truth. "Done" = every acceptance criterion below is implemented for real and demonstrated.
 
 ## 0. Principles (non-negotiable)
-- **Private self-hosted inference.** Network model traffic is limited to the
-  user's GB10 over Tailscale plus first-run model downloads. No telemetry or
+- **Private self-hosted inference.** The supported deployment uses local ASR.
+  Default AI traffic uses a private server through an encrypted SSH tunnel.
+  Users can configure their own private model endpoints. No telemetry or
   third-party cloud ASR/LLM.
-- **No mocks.** Zero fake / hardcoded / placeholder / stubbed transcripts or LLM outputs anywhere.
-  Every layer calls the real model. `grep -riE "mock|fake|dummy|stub|placeholder|hardcode|lorem|TODO"`
-  over source returns nothing meaningful.
+- **Real inference.** Product code and end-to-end checks must never fabricate
+  transcripts or LLM outputs. Unit tests may isolate dependencies with test
+  doubles. The source check in J3 applies to `whisperflow_local/`.
 - **Never freezes the UI.** All capture / ASR / LLM work runs off the AppKit main thread.
-- **Graceful degradation.** Mic missing, Ollama down, or model absent must degrade (e.g. raw ASR
+- **Graceful degradation.** Mic missing, remote LLM down, or model absent must degrade (e.g. raw ASR
   with a clear message), never crash.
 
 ## 1. Tech stack (pinned)
-- Python 3.11+, macOS menu-bar app via **`rumps`**.
-- Global hotkeys + keystroke synthesis via **`pynput`**.
+- Python 3.11+ with a **SwiftUI / AppKit** window and **Metal** renderer on
+  macOS 14+. Global shortcuts and the menu-bar waveform stay available when
+  the Studio window closes.
+- Global hotkeys and shortcuts via **`pynput`**, literal Unicode typing via **Quartz**.
 - Mic capture via **`sounddevice`** (16 kHz mono).
 - **ASR = SenseVoiceSmall** via **`funasr`** `AutoModel("iic/SenseVoiceSmall")` + `fsmn-vad`,
   auto-language + inverse-text-normalization; emotion/event tags stripped from output.
   (Accepted equivalent if funasr install fails: `sherpa-onnx` SenseVoice int8.)
-- **ASR backends (as of 2026-07-08):** the recognizer is dual-backend, mirroring the LLM — a
-  remote **Qwen3-ASR** (vLLM OpenAI `/v1/audio/transcriptions`, port 8001) is primary with the
-  local SenseVoice as automatic fallback + the same 3-strike breaker/cooldown (shared
-  `breaker.CircuitBreaker`). `asr_router.ASRRouter` composes them; menu → ASR Engine pins local.
-  Hotwords (`vocab_terms`) bias the remote natively via the request `prompt` and still drive
-  `apply_phonetic_hotwords` for SenseVoice. See
+- **ASR backends (as of 2026-11-09):** `asr_engine="sensevoice"` selects local
+  SenseVoice. Qwen3.8 has priority on the private server. The Qwen3-ASR-1.7B co-hosting trial
+  was stopped because it left only about 0.64 GiB per card. The optional remote
+  Qwen3-ASR adapter remains available for an independently provisioned private
+  endpoint, with SenseVoice fallback and the shared 3-strike circuit breaker.
+  `vocab_terms` drives `apply_phonetic_hotwords` for SenseVoice. See
   `docs/superpowers/specs/2026-07-08-qwen-asr-remote-backend-design.md`.
-- **LLM = `Qwen3.6-35B-A3B` via vLLM on the private GB10.** Thinking mode MUST be
+- **LLM = `Qwen3.8-Flash-Next-FP8` via vLLM on the private server.** Thinking mode MUST be
   disabled so it returns only the corrected text, with no `<think>` blocks.
-- **LLM backend (as of 2026-08-27):** `llm_backend="remote"` sends every cleanup
-  request to the GB10 OpenAI `/v1` endpoint. Remote failure propagates to the
+  Each LLM request sets `max_tokens` from `vllm_max_tokens` (default 1024).
+- **LLM backend (as of 2026-11-09):** `llm_backend="remote"` sends every cleanup
+  request to the selected vLLM endpoint (localhost by default). Remote failure propagates to the
   app's deterministic cleanup path; local Ollama is never contacted. Legacy
   backend classes remain only for compatibility with older configs/tests.
 - Clipboard via **`pyperclip`**. History via **SQLite** (stdlib `sqlite3`).
@@ -44,9 +48,11 @@ of truth. "Done" = every acceptance criterion below is implemented for real and 
 - A1 **Push-to-talk**: hold a global hotkey (default Right Option) to record; release to transcribe.
 - A2 **Hands-free toggle**: a second hotkey starts/stops recording without holding.
 - A2b **Generation hold**: `Shift` + the push-to-talk key records a *content-generation*
-  request instead (C4). Both are HELD bindings matched by one predicate on the modifier
-  *context* (the pressed key's own modifier family is excluded), so they are mutually
-  exclusive by construction. `fn` is NOT usable: pynput exposes no `fn` key on macOS.
+  request (C4). Match held bindings most specific first, excluding the trigger's
+  own modifier family. Adding Shift during a hold upgrades it to generation.
+  Releasing Shift first keeps that choice. Releasing the trigger ends the session
+  exactly once, including recovery from a missed release. `pynput` exposes no
+  `fn` key on macOS.
 - A3 Hotkeys are **configurable** in Settings and persist across restarts.
 - A4 Live **input-level / recording indicator** while capturing.
 - AC: each mode records real audio and produces a real transcript inserted into the focused app.
@@ -62,9 +68,9 @@ of truth. "Done" = every acceptance criterion below is implemented for real and 
 ### C. AI formatting & generation (LLM layer, toggleable)
 - C1 **Cleanup**: punctuation repair, filler-word and stutter removal, ASR homophone
   correction; code-switching kept verbatim.
-- C2 **Two formatting modes** (as of 2026-09-03), picked from the menu and never
+- C2 **Two formatting modes** (as of 2026-09-03), picked in Studio and never
   overridden by anything else:
-  - `Verbatim` (原文口語) — keeps the spoken wording. The model rewrites the whole
+  - `Verbatim` (原文口語) — with output language set to follow speech, keeps the spoken wording. The model rewrites the whole
     utterance (an edit list cannot move a misplaced 。), but every rewrite must pass
     `textproc.guard_verbatim`: the output's characters minus punctuation and case must
     be a **subsequence** of the input's and keep ≥70% of them. That permits deleting
@@ -72,54 +78,88 @@ of truth. "Done" = every acceptance criterion below is implemented for real and 
     and summarising impossible. Homophone fixes travel as a separate edit list through
     `textproc.apply_edits`. Both channels come back from ONE model call.
   - `Structured` (書面結構化) — understands the utterance and re-emits it as structured
-    written Chinese: 口語→書面語, self-corrections resolved to the speaker's final
+    written text in the spoken language: 口語→書面語, self-corrections resolved to the speaker's final
     intent, grouped and numbered. Deliberately unguarded; it is a transformation.
 - C3 **Voice commands** parsed from speech and applied, not typed literally: new line, new
   paragraph, "scratch that"/"delete that" (drop last segment), "all caps", "send"/"press enter".
-- C4 **Content generation** (hold `Shift`+push-to-talk): the user speaks a *request* and the
-  model writes the content, which is pasted like a dictation. A vague request first gets a
-  **clarify panel** (≤2 questions, 2-3 options each plus free text) at the waveform pill's
-  anchor, answered by click or by pressing 1-3, Esc to cancel. The panel is a nonactivating
-  NSPanel that becomes key WITHOUT activating the app, so the paste target is preserved.
-- AC: real GB10 output shown for both C2 modes, one C3 command, and both C4 paths
+- C4 **Content generation** (hold `Shift`+push-to-talk) writes content from a
+  spoken request. For an ambiguous request, a nonactivating **clarify panel**
+  at the waveform pill asks up to two questions with 2–3 options and free text.
+  Click, press 1–3 or type an answer. Esc and timeout skip remaining questions
+  and generate with answers already given. The panel must close before insertion
+  so the original app keeps focus.
+- C5 **Output language**: a separate Studio control selects `auto` (follow speech, default),
+  `en` (English), `zh-Hant` (Traditional Chinese), or `zh-Hans` (Simplified Chinese).
+  This is independent of ASR language and interface language, persists in Config,
+  and never changes a shared server's settings. Follow-speech retains the existing
+  guarded Verbatim route and preserves English in Structured mode. A fixed language
+  performs translation and the selected formatting style in one LLM call, including
+  when AI Cleanup is off. The intentional translation does not use the subsequence
+  guard. Explicit Chinese script selection takes precedence over `traditional_hk`.
+  Generation uses the same selected language and does not ask for it again.
+  Empty or token-truncated translations fail with a notice and no insertion;
+  the original dictation remains available in History. Voice commands are parsed
+  before translation; all-caps and send actions apply to the final result.
+- AC: real private server output shown for both C2 modes, one C3 command, and both C4 paths
   (clear request → written directly; vague request → clarified, then written).
 
 ### D. Personalization
 - D1 **Custom dictionary**: user word/replacement list (names, jargon, spellings) applied as
-  post-processing and/or prompt hints; editable in Settings.
+  post-processing and/or prompt hints; editable in Vocabulary.
 - D2 **(removed 2026-09-03)** Per-app formatting rules. They silently overrode the mode the
-  user had ticked in the menu, which is the opposite of the intended contract: the menu
+  user had selected. The user's explicit formatting
   choice is authoritative. `Config.load` migrates old `app_rules` away.
 - D3 All personalization persists in config.
 - AC: a dictionary replacement demonstrably changes output.
 
 ### E. Text injection
-- E1 Insert transcript into the focused app via clipboard + synthesized Cmd+V, then **restore the
-  previous clipboard**.
-- E2 **Fallback**: direct keystroke typing if paste fails.
-- E3 **Copy-only** option (no auto-paste).
+- E1 **Typing Effect** is on by default. Type literal Unicode into the focused
+  app and paste newlines to avoid triggering Return. With the effect off, paste
+  the full text via ⌘V. Restore previous clipboard text after automatic paste.
+- E2 If typing stops partway, paste only the remaining text. If that fails,
+  leave the remainder on the clipboard. A failed full paste can fall back to
+  direct typing. Never repeat a prefix or auto-send an incomplete message.
+- E3 **Copy Only** and missing Accessibility permission both leave the text on
+  the clipboard for manual insertion.
 - AC: injection path exercised (documented manual check for cross-app paste + automated clipboard test).
 
 ### F. History
 - F1 Persist every transcription (timestamp, raw text, formatted text, app, profile) in SQLite.
-- F2 View recent history from the menu; copy or re-insert any entry; clear history.
+- F2 View recent transcripts in Studio. Search History by app, original or result,
+  copy or re-insert an entry, delete one entry or clear the library.
+- F3 History and Vocabulary share range selection, multi-select, filtered
+  select all, copy, confirmed delete and short-lived undo. A new search
+  clears the previous selection. Select all includes unloaded matching pages.
 - AC: after runs, DB contains real rows; re-insert works.
 
-### G. Menu-bar UX, settings, onboarding
+### G. Studio, settings, onboarding
 - G1 Menu-bar **status icon** reflects state: idle / recording / transcribing / formatting / error.
-- G2 **Settings** UI (menu or window): hotkeys, ASR language, LLM on/off + model, formatting
-  mode (2 options), dictionary editor, copy-only toggle, launch-at-login.
+- G2 **Studio** supports Dictate and Write, speech and output languages, and two
+  dictation formats. Recordings started here open a result for review. External
+  shortcut recordings target the original app and fall back to the clipboard if
+  it loses focus. Settings covers hotkeys, ASR engine, AI cleanup, private model
+  status, permissions, copy-only and launch-at-login. Vocabulary handles D1.
 - G3 **Onboarding / first run**: guide the user to grant Microphone + Accessibility + Input
   Monitoring; show model-download progress.
 - G4 **Feedback**: start/stop cue (sound or HUD) and a completion/error notification.
-- AC: app launches, menu-bar item + menu items present (shown via run/log).
+- G5 Appearance offers Prism, Ink and Tape with distinct recording controls,
+  light/dark/system appearance and reduced motion. Respect system Reduce Motion.
+- G6 Configure private ASR and LLM endpoints, manual or discovered model IDs,
+  credentials and advanced options in Studio. Validate each draft before
+  publishing it. Saving ASR settings does not implicitly enable remote ASR.
+  Keep stored keys out of the UI. Never forward a key across a server change.
+- AC: launch the native app, switch sections, record and inspect a result, and
+  check the floating HUD, clarification panel, Dock and menu-bar controls.
 
 ### H. Robustness & privacy
 - H1 UI never blocks (threaded pipeline).
-- H2 GB10 LLM down → deterministic cleanup/raw ASR with a clear message; model
-  missing → actionable error; never call Ollama.
-- H3 Model network calls are limited to private GB10 endpoints + first-run downloads.
-- AC: a dead-GB10 path shown degrading gracefully without an Ollama fallback.
+- H2 If the LLM is unavailable, notify the user. Follow-speech dictation falls
+  back to deterministic cleanup. Translation and generation insert nothing
+  (see C4–C5). A missing ASR model gives an actionable error. Never call Ollama.
+- H3 Model network calls use the selected private endpoints and first-run
+  downloads. Discovery requests the catalogue without speech or transcripts.
+  Do not follow redirects for credentialed requests or inference.
+- AC: a disconnected server path shown degrading gracefully without an Ollama fallback.
 
 ### I. Packaging
 - I1 One-command run after `pip install -r requirements.txt` (documented entrypoint).
@@ -129,12 +169,13 @@ of truth. "Done" = every acceptance criterion below is implemented for real and 
 
 ### J. Testing & verification
 - J1 Real **end-to-end** script: real audio → real SenseVoiceSmall transcript →
-  real GB10 Qwen3.8 cleanup → printed output.
+  real Qwen3.8 cleanup → printed output.
 - J2 Automated tests for: voice-command parsing (C3), dictionary replacement (D1), the
   Verbatim rewrite guard (C2 — accepts filler/punctuation edits, rejects translation,
   reordering, insertion and summarising), clarify parsing + the worker/main handoff (C4),
   hold-binding exclusivity (A2b), history storage (F1), tag-stripping (B1). All pass.
-- J3 No-mocks grep (Principle 0) run and shown clean.
+- J3 Run `git grep --untracked -inE 'mock|fake|dummy|stub|placeholder|hardcode|lorem|TODO' -- whisperflow_local/`
+  and show that the product source is clean.
 - J4 A **self-audit checklist** mapping every criterion A1…I3 to its implementing module + test,
   printed at the end.
 

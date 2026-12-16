@@ -8,7 +8,7 @@ Part B: the EXACT shipped Clean pipeline
   quick_clean -> apply_phonetic_hotwords -> llm.propose_cleanup -> guard + apply_edits
 run against the real SenseVoice outputs captured in app.log (per-sentence
 audio is not retained, so we feed the genuine ASR strings), with real
-Qwen3.6-35B-A3B via GB10 vLLM. Prints before -> after so corrections and the
+Qwen3.8-Flash-Next-FP8 via private vLLM. Prints before -> after so corrections and the
 must-not-change regressions are both visible.
 
 Usage: .venv/bin/python scripts/itest_postcorrect_live.py
@@ -65,7 +65,7 @@ def main():
     else:
         print("[Part A] no last_recording.wav found; skipping live ASR\n")
 
-    # ---- Part B: full Clean post-correction pipeline, real GB10 vLLM --------
+    # ---- Part B: full Clean post-correction pipeline, real private vLLM --------
     llm = VLLMBackend(
         cfg.get("vllm_url"), cfg.get("vllm_model"),
         connect_timeout=cfg.get("vllm_connect_timeout"),
@@ -74,9 +74,10 @@ def main():
         api_key=(os.environ.get("WHISPERFLOW_VLLM_API_KEY")
                  or cfg.get("vllm_api_key")),
         reasoning_effort=cfg.get("vllm_reasoning_effort"),
+        max_tokens=cfg.get("vllm_max_tokens"),
     )
     if not llm.ping():
-        print("[Part B] GB10 vLLM unreachable — aborting"); sys.exit(1)
+        print("[Part B] private vLLM unreachable — aborting"); sys.exit(1)
 
     print("[Part B] Clean pipeline (quick_clean -> phonetic hotwords -> "
           "LLM edits -> apply_edits):\n")

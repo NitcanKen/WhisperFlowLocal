@@ -34,11 +34,11 @@ def test_existing_config_permissions_are_hardened(tmp_path):
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
-def test_private_gb10_defaults_are_remote_and_credential_free():
-    assert DEFAULTS["asr_engine"] == "qwen3"
+def test_private_server_defaults_are_remote_and_credential_free():
+    assert DEFAULTS["asr_engine"] == "sensevoice"
     assert DEFAULTS["llm_backend"] == "remote"
     assert DEFAULTS["qwen_asr_url"] == "http://127.0.0.1:8800/v1"
-    assert DEFAULTS["vllm_url"] == "http://127.0.0.1:8090/v1"
-    assert DEFAULTS["vllm_model"] == "Qwen3.6-35B-A3B"
+    assert DEFAULTS["vllm_url"] == "http://127.0.0.1:18804/v1"
+    assert DEFAULTS["vllm_model"] == "Qwen3.8-Flash-Next-FP8"
     assert DEFAULTS["qwen_asr_api_key"] == ""
     assert DEFAULTS["vllm_api_key"] == ""

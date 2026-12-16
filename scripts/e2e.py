@@ -2,7 +2,7 @@
 
 Generates REAL audio with macOS `say` (TTS -> waveform -> microphone-format
 WAV), runs it through the ACTUAL SenseVoiceSmall model, then through the
-ACTUAL Qwen3.6-35B-A3B on the private GB10 vLLM endpoint. Prints every stage.
+ACTUAL Qwen3.8-Flash-Next-FP8 on the private vLLM endpoint. Prints every stage.
 
 Usage: .venv/bin/python scripts/e2e.py
 """
@@ -82,10 +82,10 @@ def main() -> int:
         api_key=(os.environ.get("WHISPERFLOW_VLLM_API_KEY")
                  or cfg.get("vllm_api_key")),
         reasoning_effort=cfg.get("vllm_reasoning_effort"),
+        max_tokens=cfg.get("vllm_max_tokens"),
     )
     llm_ok = llm.ping()
-    print(f"[llm] GB10 at {cfg.get('vllm_url')} model={cfg.get('vllm_model')} "
-          f"reachable={llm_ok}")
+    print(f"[llm] reachable={llm_ok}")
 
     failures = 0
     for i, (label, voice, text) in enumerate(clips, 1):
@@ -122,15 +122,17 @@ def main() -> int:
                           + llm.format_text(parsed.text, "Structured"))
             except LLMUnavailable as exc:
                 print(f"[clip {i}] LLM degraded gracefully: {exc}")
+                failures += 1
         elif not llm_ok:
-            print(f"[clip {i}] LLM skipped (GB10 not reachable) — raw "
+            print(f"[clip {i}] LLM skipped (private server not reachable) — raw "
                   f"transcript would be inserted, per graceful degradation.")
+            failures += 1
 
     print("=" * 72)
     if failures:
-        print(f"E2E RESULT: FAIL ({failures} clip(s) produced no transcript)")
+        print(f"E2E RESULT: FAIL ({failures} clip(s) did not complete ASR + LLM)")
         return 1
-    print("E2E RESULT: OK — real audio -> real SenseVoice -> real GB10 Qwen3.8 pipeline works")
+    print("E2E RESULT: OK — real audio -> real SenseVoice -> real Qwen3.8 pipeline works")
     return 0
 
 

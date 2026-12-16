@@ -483,11 +483,9 @@ def parse_voice_commands(text: str) -> ParsedUtterance:
 # ------------------------------------------------------- verbatim guard
 # The Verbatim profile lets the LLM rewrite the WHOLE utterance, because the
 # misplaced 。／？ the ASR's ITN emits cannot be fixed by an {"from","to"} edit
-# list (see apply_edits' guards, which never touch punctuation). Handing a
-# model free rein is what CLAUDE.md warns about — verified live, it silently
-# converts Cantonese to written Chinese and reorders clauses. So the rewrite is
-# accepted only when it provably did nothing but DELETE characters and CHANGE
-# PUNCTUATION:
+# list (see apply_edits' guards, which never touch punctuation). Unrestricted
+# rewrites can convert Cantonese to written Chinese or reorder clauses.
+# Check that the remaining characters still occur in their original order:
 #
 #   skeleton(s) = every character except punctuation/whitespace, casefolded.
 #   accept  <=>  skeleton(clean) is a subsequence of skeleton(base)

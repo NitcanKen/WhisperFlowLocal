@@ -1,4 +1,4 @@
-"""WhisperFlow-Local: 100% local Cantonese-English dictation for macOS."""
+"""WhisperFlow-Local: private Cantonese-English speech studio for macOS."""
 
 __version__ = "1.0.0"
 APP_NAME = "WhisperFlow-Local"

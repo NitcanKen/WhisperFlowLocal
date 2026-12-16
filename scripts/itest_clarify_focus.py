@@ -11,7 +11,7 @@ Run it, then look at the printed report:
     .venv/bin/python scripts/itest_clarify_focus.py
 
 PASS  = a borderless non-activating NSPanel can become key while the
-        frontmost application is unchanged  -> ClarifyPanel can own an
+        frontmost application is unchanged  -> the panel can own an
         editable NSTextField (source "panel").
 FAIL  = it cannot  -> fall back to answering through the global listener,
         or by voice.

@@ -1,4 +1,5 @@
 """SQLite-backed transcription history."""
+import json
 import sqlite3
 import threading
 import time
@@ -15,6 +16,10 @@ CREATE TABLE IF NOT EXISTS transcriptions (
     profile TEXT
 );
 """
+_FILTER = (" WHERE ?1 = '' OR instr(lower(raw), lower(?1)) "
+           "OR instr(lower(formatted), lower(?1)) OR instr(lower(app), lower(?1)) "
+           "ORDER BY ts DESC, id DESC")
+_CHOSEN = " WHERE id IN (SELECT value FROM json_each(?))"
 
 
 class History:
@@ -36,20 +41,53 @@ class History:
             self._conn.commit()
             return cur.lastrowid
 
-    def recent(self, limit: int = 10) -> list:
+    @staticmethod
+    def _entry(row):
+        return dict(zip(("id", "ts", "raw", "formatted", "app", "profile"), row))
+
+    def recent(self, limit: int = 10, query: str = "") -> list:
+        # INSTR treats punctuation, % and underscores literally.
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, ts, raw, formatted, app, profile FROM transcriptions "
-                "ORDER BY id DESC LIMIT ?",
-                (limit,),
+                "SELECT id, ts, raw, formatted, app, profile FROM transcriptions" + _FILTER + " LIMIT ?2",
+                (query.strip(), limit),
             ).fetchall()
-        return [
-            {
-                "id": r[0], "ts": r[1], "raw": r[2],
-                "formatted": r[3], "app": r[4], "profile": r[5],
-            }
-            for r in rows
-        ]
+        return [self._entry(row) for row in rows]
+
+    def matching_ids(self, query):
+        # Select beyond the first page without loading every transcript.
+        with self._lock:
+            return [row[0] for row in self._conn.execute(
+                "SELECT id FROM transcriptions" + _FILTER, (query.strip(),))]
+
+    def selected(self, ids, *, remove=False):
+        # Bind one JSON array so large selections stay within SQLite's parameter limit.
+        args = (json.dumps([i for i in ids if type(i) is int and i > 0]),)
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                "SELECT id, ts, raw, formatted, app, profile FROM transcriptions" +
+                _CHOSEN + " ORDER BY ts DESC, id DESC", args).fetchall()
+            if remove:
+                self._conn.execute("DELETE FROM transcriptions" + _CHOSEN, args)
+        return [self._entry(row) for row in rows]
+
+    def restore(self, rows):
+        with self._lock, self._conn:
+            self._conn.executemany(
+                "INSERT INTO transcriptions (id, ts, raw, formatted, app, profile) "
+                "VALUES (:id, :ts, :raw, :formatted, :app, :profile)", rows)
+
+    def get(self, entry_id: int):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, ts, raw, formatted, app, profile FROM transcriptions WHERE id = ?",
+                (entry_id,),
+            ).fetchone()
+        return self._entry(row) if row else None
+
+    def delete(self, entry_id: int) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM transcriptions WHERE id = ?", (entry_id,))
 
     def count(self) -> int:
         with self._lock:

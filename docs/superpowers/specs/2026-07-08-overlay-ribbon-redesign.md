@@ -49,7 +49,7 @@ Redesign the waveform HUD pill so that:
    overlay file).
 4. `.venv/bin/python -m whisperflow_local --selftest` exits 0.
 5. `grep -riE "mock|fake|dummy|stub|placeholder|hardcode|lorem|TODO" whisperflow_local/`
-   produces no output (repo hygiene rule from CLAUDE.md).
+   produces no output (see [the specification](../../../SPEC.md) §0).
 6. Public interface of `WaveformOverlay` is unchanged: `__init__()`,
    `tick(state: str, level: float)`, `is_visible()` — `app.py` must not need
    edits.

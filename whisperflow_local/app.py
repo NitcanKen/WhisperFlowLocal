@@ -1,74 +1,44 @@
-"""WhisperFlow-Local menu-bar application (rumps).
-
-All capture/ASR/LLM work runs on worker threads; the AppKit main thread only
-renders menu state via a 33 ms timer, so the UI never blocks. Display text is
-localized (en / zh-HK) via i18n.tr; internal keys stay English.
-"""
-import datetime
+"""WhisperFlow's native studio, global shortcuts and private inference pipeline."""
 import fcntl
-import json
 import os
 import queue
 import subprocess
 import threading
 import time
 
-import rumps
+from AppKit import NSApplication, NSAutoreleasePool
 
 from . import APP_NAME, launchagent, paths, permissions
 from .applog import log
 from .asr import RemoteQwenASRBackend, SenseVoiceEngine
 from .asr_router import ASRRouter
 from .audio import Recorder, duration_seconds, save_wav
-from .clarify import CLARIFY_TIMEOUT, ClarifyPanel, ClarifyRequest
-from .config import Config
-from .frontmost import frontmost_app_name
+from .clarify import CLARIFY_TIMEOUT, ClarifyRequest
+from .config import Config, DEFAULTS
+from .frontmost import frontmost_app_name, frontmost_pid
 from .history import History
-from .hotkeys import HotkeyManager, retarget_hold
+from .hotkeys import HotkeyManager, retarget_hold, validate_shortcuts
 from .i18n import set_language, tr
-from .keycap import KeyCapturePanel, pretty_combo, pretty_key
 from .injector import copy_to_clipboard, delete_chars, insert, press_enter
-from .llm import LLMUnavailable, PROFILES, VLLMBackend
-from .overlay import WaveformOverlay
+from .keycap import pretty_combo, pretty_key
+from .llm import LLMUnavailable, VLLMBackend
+from .model_settings import (
+    SettingError, discover_models, editor_snapshot, probe_options, validated_settings,
+)
 from .router import LLMRouter
 from .sounds import play
+from .studio import CHOICES, SWITCHES, NativeStudio, change_words, edit_word, preference_snapshot
 from .textproc import (
-    apply_dictionary,
-    apply_edits,
-    apply_phonetic_hotwords,
-    guard_verbatim,
-    parse_vocab_entry,
-    parse_voice_commands,
-    quick_clean,
-    requested_script,
-    should_use_llm,
-    to_simplified,
-    strip_punctuation,
-    to_hk,
-    vocab_terms,
+    apply_dictionary, apply_edits, apply_phonetic_hotwords, guard_verbatim,
+    parse_voice_commands, quick_clean, requested_script, should_use_llm,
+    to_simplified, strip_punctuation, to_hk, vocab_terms,
 )
 
-LANG_CODES = ["auto", "yue", "en", "mixed"]
-PROFILE_NAMES = ["Verbatim", "Structured"]
-UI_LANGS = [("auto", "Auto (跟隨系統)"), ("en", "English"), ("zh-HK", "廣東話 zh-HK")]
-LEVEL_BARS = "▁▂▃▄▅▆▇█"
 
-
-def _notify(title: str, message: str) -> None:
-    try:
-        rumps.notification(APP_NAME, title, message)
-    except Exception:
-        # Notifications need an app bundle; fall back to log output.
-        print(f"[{APP_NAME}] {title}: {message}")
-
-
-class WhisperFlowApp(rumps.App):
-    def __init__(self):
-        super().__init__("🎤", quit_button=None)
+class WhisperFlowApp:
+    def __init__(self, *, testing=False):
         paths.ensure_dirs()
-        if not os.environ.get("WFL_SELFTEST"):
-            # --selftest only builds the menu and exits; it must not clash with
-            # an already-running app instance over the single-instance lock.
+        if not testing:
             self._acquire_single_instance_lock()
         self.config = Config()
         set_language(self.config.get("ui_language"))
@@ -76,84 +46,51 @@ class WhisperFlowApp(rumps.App):
         self.asr = self._build_asr_router()
         self.history = History()
         self.llm = self._build_router()
-
-        self.state = "loading"  # loading|idle|recording|transcribing|formatting|error
+        self.state = "loading"
         self.state_msg = tr("status_loading_model")
-        self._last_inserted = ""
-        self._last_insert_path = ""
-        self._last_formatted = ""
-        self._history_dirty = True
-        # Set by the LLMRouter / ASRRouter notify callbacks (worker thread); the
-        # main-thread UI timer picks them up and shows the fallback/reconnect notice.
-        self._llm_switch_dirty = False
-        self._llm_switch_note = None
-        self._asr_switch_dirty = False
-        self._asr_switch_note = None
-        self._jobs = queue.Queue()
-        self.overlay = WaveformOverlay()
-        self.keycap = KeyCapturePanel()
-        self.clarify = ClarifyPanel()
-        # Worker -> main handoff for the clarify round (same dirty-flag
-        # pattern as _llm_switch_note/_llm_switch_dirty above).
-        self._clarify_req = None
-        self._clarify_dirty = False
-        # Set once the card starts closing; the request is resolved only after
-        # it has finished, so the worker's Cmd+V can never land in our panel
-        # and the closing animation is actually seen.
-        self._clarify_pending = None
+        self._last_inserted = self._last_insert_path = ""
+        self._last_target = self._target_pid = None
+        self._local_session = False
         self._session_mode = "dictate"
+        self._asr_fallback = False
         self._capture_session = None
-        self._capture_kind = None
         self._capture_deadline = 0.0
-        self._capture_flash_until = 0.0
-        self._shown_title = None
-        self._shown_status = None
-
-        self._build_menu()
-
-        self._worker = threading.Thread(target=self._work_loop, daemon=True)
-        self._worker.start()
-
-        if os.environ.get("WFL_SELFTEST"):
-            return  # construction-only check: skip model load, hotkeys, timers
-
-        if os.environ.get("WFL_NO_PRELOAD"):
-            # Test hook: skip eager model load (it loads lazily on first use).
-            self.state = "idle"
-            self.state_msg = tr("status_ready")
-        else:
-            self._loader = threading.Thread(target=self._preload, daemon=True)
-            self._loader.start()
-
+        self._capture_kind = None
+        self._clarify_req = self._clarify_pending = None
+        self._question_serial = 0
+        self._search = ""
+        self._limit = 60
+        self._library_revision = 0
+        self._last_removal = None
+        self._removal_id = 0
+        self._clear_epoch = 0
+        self._restore_lock = threading.Lock()
+        self._last_activity = None
+        self._controls = queue.SimpleQueue()
+        self._jobs = queue.SimpleQueue()
+        self._updates = queue.SimpleQueue()
+        self._library_requests = queue.SimpleQueue()
         self.hotkeys = HotkeyManager(
-            self.config.get("ptt_key"),
-            self.config.get("toggle_hotkey"),
+            self.config.get("ptt_key"), self.config.get("toggle_hotkey"),
             self.config.get("generate_hotkey"),
-            on_ptt_down=self._begin_recording,
-            on_ptt_up=self._end_recording,
-            on_toggle=self._toggle_recording,
-            on_ptt_mode=self._recording_mode_changed,
+            on_ptt_down=lambda mode: self._control("start", mode),
+            on_ptt_up=lambda mode: self._control("stop", mode),
+            on_toggle=lambda: self._control("toggle"),
+            on_ptt_mode=lambda mode: self._control("upgrade", mode),
         )
+        self.ui = NativeStudio(self.config, self._refresh_ui, testing=testing)
+        if testing:
+            self.ui.send("library", self._library_snapshot("", self._limit))
+            self._refresh_ui()
+            return
+        for target in (self._control_loop, self._work_loop, self._library_loop):
+            threading.Thread(target=target, daemon=True).start()
+        self._refresh_history()
+        if os.environ.get("WFL_NO_PRELOAD"):
+            self.state, self.state_msg = "idle", tr("status_ready")
+        else:
+            threading.Thread(target=self._preload, daemon=True).start()
         self.hotkeys.start()
-
-        # 30 fps: drives both the menu state and the smooth waveform HUD.
-        self._timer = rumps.Timer(self._refresh_ui, 0.033)
-        self._timer.start()
-
-        # Hide the Dock icon AFTER the status item exists. Setting the
-        # Accessory policy before run() prevents the NSStatusItem from ever
-        # being created on this macOS; switching post-launch is safe.
-        self._policy_timer = rumps.Timer(self._hide_dock_icon, 1.5)
-        self._policy_timer.start()
-
-        if not permissions.accessibility_trusted():
-            log("perm", "Accessibility NOT granted — auto-paste disabled, "
-                        "falling back to clipboard mode")
-            _notify(tr("notify_perm_title"), tr("notify_perm_body"))
-
-        if not self.config.get("onboarded"):
-            self._onboard_timer = rumps.Timer(self._run_onboarding_once, 1.0)
-            self._onboard_timer.start()
 
     def _acquire_single_instance_lock(self):
         self._lockfile = open(os.path.join(paths.APP_SUPPORT, "app.lock"), "w")
@@ -163,215 +100,302 @@ class WhisperFlowApp(rumps.App):
             print(f"{APP_NAME} is already running — exiting this copy.")
             raise SystemExit(0)
 
-    # ------------------------------------------------------------ menu setup
-    def _build_menu(self):
-        self.item_status = rumps.MenuItem(tr("status_starting"))
-        self.item_status.set_callback(None)
+    def _notify(self, title, message):
+        self._updates.put(("toast", {"text": f"{title} — {message}", "icon": "exclamationmark.circle.fill"}))
 
-        self.item_toggle = rumps.MenuItem(tr("menu_toggle"),
-                                          callback=self._menu_toggle)
+    def _toast(self, message):
+        self.ui.send("toast", {"text": message})
 
-        self.menu_profile = rumps.MenuItem(tr("menu_profile"))
-        self._profile_items = {}
-        for name in PROFILE_NAMES:
-            item = rumps.MenuItem(tr(f"profile_{name}"),
-                                  callback=self._set_profile)
-            item._profile_key = name
-            self._profile_items[name] = item
-            self.menu_profile.add(item)
+    def _preferences(self):
+        self.ui.send("prefs", preference_snapshot(self.config))
 
-        self.menu_lang = rumps.MenuItem(tr("menu_language"))
-        self._lang_items = {}
-        for code in LANG_CODES:
-            item = rumps.MenuItem(tr(f"lang_{code}"),
-                                  callback=self._set_language)
-            item._lang_code = code
-            self._lang_items[code] = item
-            self.menu_lang.add(item)
+    def _library_snapshot(self, query, limit):
+        rows = self.history.recent(limit + 1, query)
+        return {"matching": self.history.matching_ids(query), "query": query,
+                "rows": rows[:limit], "more": len(rows) > limit,
+                "latest": self.history.recent(3) if query else rows[:3],
+                "count": self.history.count()}
 
-        self.menu_engine = rumps.MenuItem(tr("menu_engine"))
-        self._engine_items = {}
-        for code in ("sensevoice", "qwen3"):
-            item = rumps.MenuItem(tr(f"engine_{code}"),
-                                  callback=self._set_engine)
-            item._engine_code = code
-            self._engine_items[code] = item
-            self.menu_engine.add(item)
+    def _refresh_history(self):
+        self._library_revision += 1
+        self._library_requests.put((self._library_revision, self._search, self._limit))
 
-        self.item_llm = rumps.MenuItem(tr("menu_llm"), callback=self._toggle_llm)
+    def _library_loop(self):
+        while True:
+            request = self._library_requests.get()
+            try:
+                if isinstance(request[0], str):
+                    self._history_action(*request)
+                    continue
+                revision, query, limit = request
+                if revision != self._library_revision:
+                    continue
+                snapshot = self._library_snapshot(query, limit)
+                self._updates.put(("library", (revision, snapshot)))
+            except Exception as exc:
+                self._notify(tr("menu_history"), str(exc))
 
-        self.menu_model = rumps.MenuItem(tr("menu_model"))
-        self._backend_items = {}
-        for code in ("remote",):
-            item = rumps.MenuItem(tr(f"model_{code}"), callback=self._set_backend)
-            item._backend_code = code
-            self._backend_items[code] = item
-            self.menu_model.add(item)
+    def _history_action(self, action, items, epoch):
+        """Mutations run in order even if a search supersedes a pending refresh."""
+        if action == "restore":
+            with self._restore_lock:
+                if epoch != self._clear_epoch:
+                    return
+                self.history.restore(items)
+            self._updates.put(("dirty", None))
+        elif action == "copyMany":
+            rows = self.history.selected(items)
+            if rows:
+                self._updates.put(("clipboard", "\n\n".join(row["formatted"] for row in rows)))
+        elif action == "deleteMany":
+            rows = self.history.selected(items, remove=True)
+            if rows:
+                self._updates.put(("removed", (epoch, rows)))
 
-        self.menu_history = rumps.MenuItem(tr("menu_history"))
-        seed = rumps.MenuItem(tr("menu_history_empty"))
-        seed.set_callback(None)
-        self.menu_history.add(seed)
-
-        self.menu_settings = rumps.MenuItem(tr("menu_settings"))
-        self.menu_settings.add(rumps.MenuItem(tr("menu_set_ptt"),
-                                              callback=self._set_ptt))
-        self.menu_settings.add(rumps.MenuItem(tr("menu_set_toggle"),
-                                              callback=self._set_toggle_hotkey))
-        self.menu_vocab = rumps.MenuItem(tr("menu_vocab"))
-        seed = rumps.MenuItem("…")
-        seed.set_callback(None)
-        self.menu_vocab.add(seed)
-        self._vocab_dirty = True
-        self.menu_settings.add(self.menu_vocab)
-        self.item_copy_only = rumps.MenuItem(tr("menu_copy_only"),
-                                             callback=self._toggle_copy_only)
-        self.menu_settings.add(self.item_copy_only)
-        self.item_typing = rumps.MenuItem(tr("menu_typing"),
-                                          callback=self._toggle_typing)
-        self.menu_settings.add(self.item_typing)
-        self.item_punct = rumps.MenuItem(tr("menu_punct"),
-                                         callback=self._toggle_punct)
-        self.menu_settings.add(self.item_punct)
-        self.item_sounds = rumps.MenuItem(tr("menu_sounds"),
-                                          callback=self._toggle_sounds)
-        self.menu_settings.add(self.item_sounds)
-        self.item_login = rumps.MenuItem(tr("menu_login"),
-                                         callback=self._toggle_login)
-        self.menu_settings.add(self.item_login)
-
-        self.menu_ui_lang = rumps.MenuItem(tr("menu_ui_lang"))
-        self._ui_lang_items = {}
-        for code, label in UI_LANGS:
-            item = rumps.MenuItem(label, callback=self._set_ui_lang)
-            item._ui_lang = code
-            self._ui_lang_items[code] = item
-            self.menu_ui_lang.add(item)
-        self.menu_settings.add(self.menu_ui_lang)
-
-        self.menu_settings.add(rumps.MenuItem(tr("menu_open_config"),
-                                              callback=self._open_config))
-
-        self.menu = [
-            self.item_status,
-            None,
-            self.item_toggle,
-            self.menu_profile,
-            self.menu_lang,
-            self.menu_engine,
-            self.item_llm,
-            self.menu_model,
-            self.menu_history,
-            None,
-            self.menu_settings,
-            rumps.MenuItem(tr("menu_permissions"),
-                           callback=self._show_onboarding),
-            None,
-            rumps.MenuItem(tr("menu_quit"), callback=self._quit),
-        ]
-        self._sync_checkmarks()
-
-    def _sync_checkmarks(self):
-        profile = self.config.get("profile")
-        for name, item in self._profile_items.items():
-            item.state = 1 if name == profile else 0
-        lang = self.config.get("language")
-        for code, item in self._lang_items.items():
-            item.state = 1 if code == lang else 0
-        engine = self.config.get("asr_engine")
-        for code, item in self._engine_items.items():
-            item.state = 1 if code == engine else 0
-        ui_lang = self.config.get("ui_language")
-        for code, item in self._ui_lang_items.items():
-            item.state = 1 if code == ui_lang else 0
-        self.item_llm.state = 1 if self.config.get("llm_enabled") else 0
-        backend = self.config.get("llm_backend")
-        for code, item in self._backend_items.items():
-            item.state = 1 if code == backend else 0
-        self.item_copy_only.state = 1 if self.config.get("copy_only") else 0
-        self.item_typing.state = 1 if self.config.get("typing_effect") else 0
-        self.item_punct.state = 1 if self.config.get("punctuation") else 0
-        self.item_sounds.state = 1 if self.config.get("sounds") else 0
-        self.item_login.state = 1 if launchagent.is_enabled() else 0
-
-    def _hide_dock_icon(self, timer):
-        timer.stop()
-        try:
-            from AppKit import (
-                NSApplication,
-                NSApplicationActivationPolicyAccessory,
-            )
-            NSApplication.sharedApplication().setActivationPolicy_(
-                NSApplicationActivationPolicyAccessory
-            )
-            log("ui", "Dock icon hidden (accessory policy applied post-launch)")
-        except Exception as exc:
-            log("ui", f"policy switch skipped: {exc}")
-
-    # ------------------------------------------------------------ UI refresh
-    def _refresh_ui(self, _timer):
-        # Smooth HUD first — it wants every tick.
-        self.overlay.tick(self.state, self.recorder.level)
+    def _refresh_ui(self):
+        # UI callbacks enqueue actions. Drain on a later main-loop tick, never
+        # publish into an active SwiftUI view update or while a key is matched.
+        while not self.ui.events.empty():
+            evt = self.ui.events.get()
+            try:
+                self._handle(evt)
+            except Exception as exc:
+                self._notify(tr("notify_pipeline_err"), str(exc))
+                self._preferences()
+        if self._last_removal and time.monotonic() > self._last_removal[0]:
+            self._last_removal = None
         self._poll_capture()
         self._poll_clarify()
-
+        activity = (self.state, self._session_mode, self.state_msg, self._local_session,
+                    self._asr_fallback, self._capture_kind or "")
+        if activity != self._last_activity:
+            self._last_activity = activity
+            self.ui.send("activity", dict(zip(
+                ("state", "mode", "message", "local", "fallback", "capture"), activity)))
         if self.state == "recording":
-            bar = LEVEL_BARS[min(len(LEVEL_BARS) - 1,
-                                 int(self.recorder.level * len(LEVEL_BARS)))]
-            new_title = f"🔴{bar}"
-        else:
-            new_title = {
-                "loading": "⏳", "idle": "🎤", "transcribing": "✍️",
-                "formatting": "✨", "generating": "✨", "clarifying": "❓",
-                "error": "⚠️",
-            }.get(self.state, "🎤")
-        # Only touch NSStatusItem/menu when something actually changed.
-        if new_title != self._shown_title:
-            self._shown_title = new_title
-            self.title = new_title
-        status = self.state_msg[:70]
-        if status != self._shown_status:
-            self._shown_status = status
-            self.item_status.title = status
-        if self._history_dirty:
-            self._history_dirty = False
-            self._rebuild_history_menu()
-        if self._vocab_dirty:
-            self._vocab_dirty = False
-            self._rebuild_vocab_menu()
-        if self._clarify_dirty:
-            self._clarify_dirty = False
-            self._show_clarify(self._clarify_req)
-        if self._llm_switch_dirty:
-            self._llm_switch_dirty = False
-            self._apply_llm_switch(*self._llm_switch_note)
-        if self._asr_switch_dirty:
-            self._asr_switch_dirty = False
-            self._apply_asr_switch(*self._asr_switch_note)
+            self.ui.level(self.recorder.level)
+        while not self._updates.empty():
+            kind, value = self._updates.get()
+            if kind == "dirty":
+                self._refresh_history()
+            elif kind == "removed":
+                epoch, rows = value
+                if epoch == self._clear_epoch:
+                    self._offer_undo("history", rows, len(rows))
+                self._refresh_history()
+            elif kind == "library":
+                revision, snapshot = value
+                if revision == self._library_revision:
+                    self.ui.send("library", snapshot)
+            elif kind == "clarify":
+                if not value.done.is_set():
+                    self._clarify_req = value
+                    self._show_clarify(value)
+            elif kind == "prefs":
+                self._preferences()
+            elif kind == "checked":
+                router, status = value
+                if router is self.llm:
+                    self.ui.send("connection", status)
+            else:
+                self.ui.send(kind, value)
 
-    def _rebuild_history_menu(self):
+    def _handle(self, event):
+        action = event["action"]
+        key, value = event.get("key"), event.get("value")
+        if action == "record":
+            if event.get("mode") in ("generate", "dictate"):
+                self._control("studio", event["mode"])
+        elif action in ("toggle", "stop", "discard"):
+            self._control(action)
+        elif action == "set":
+            if key == "login" and type(value) is bool:
+                if launchagent.is_enabled() != value:
+                    threading.Thread(target=self._login, daemon=True).start()
+            elif key == "typing_cps" and type(value) in (float, int) and 1 <= value <= 500:
+                self.config.set(key, value)
+                self._preferences()
+            elif ((key in CHOICES and value in CHOICES[key])
+                  or (key in SWITCHES and type(value) is bool)):
+                if key == "asr_engine" and self.state not in ("idle", "error"):
+                    return
+                self.config.set(key, value)
+                if key == "ui_language":
+                    set_language(value)
+                elif key == "asr_engine":
+                    self.asr.set_engine(value)
+                    self._asr_fallback = False
+                    self.state = "loading"
+                    self.state_msg = tr("status_loading_model")
+                    threading.Thread(target=self._preload, daemon=True).start()
+                self._preferences()
+        elif action == "refresh":
+            self._preferences()
+        elif action in ("word", "removeWord"):
+            changed = edit_word(self.config, event["source"], event["replacement"],
+                                remove=action == "removeWord")
+            if changed and self._last_removal and self._last_removal[1] == "words":
+                self._last_removal = None
+            self._preferences()
+            self._toast(tr("studio_vocab_saved" if changed else "studio_vocab_same"))
+        elif action in ("removeWords", "editWord"):
+            previous = {k: self.config.get(k) for k in ("dictionary", "hotwords")}
+            count = change_words(self.config, event["words"],
+                                 new=event["new"] if action == "editWord" else None)
+            self._preferences()
+            if not count:
+                self._toast(tr("studio_word_conflict"))
+            elif action == "removeWords":
+                self._offer_undo("words", previous, count)
+            else:
+                self._last_removal = None
+                self._toast(tr("studio_vocab_saved"))
+        elif action == "search":
+            self._search, self._limit = value, 60
+            self._refresh_history()
+        elif action == "more":
+            self._limit += 60
+            self._refresh_history()
+        elif action in ("deleteMany", "copyMany"):
+            if isinstance(event.get("ids"), list) and event["ids"]:
+                self._library_requests.put((action, event["ids"], self._clear_epoch))
+        elif action == "undoRemoval":
+            if self._last_removal and event.get("id") == self._removal_id:
+                deadline, scope, previous = self._last_removal
+                self._last_removal = None
+                if deadline >= time.monotonic():
+                    if scope == "words":
+                        self.config.update(previous)
+                        self._preferences()
+                    else:
+                        self._library_requests.put(("restore", previous, self._clear_epoch))
+        elif action in ("delete", "clear"):
+            if action == "delete":
+                self.history.delete(int(event["id"]))
+            else:
+                with self._restore_lock:
+                    self._clear_epoch += 1
+                    self._last_removal = None
+                    self.history.clear()
+            self._refresh_history()
+        elif action == "insert":
+            self._jobs.put(("insert", (event["text"], int(event["pid"]))))
+        elif action == "capture" and key in ("ptt", "toggle", "generate") and self.state in ("idle", "error"):
+            self._capture_session = self.hotkeys.begin_capture(key)
+            self._capture_kind = key
+            self._capture_deadline = time.monotonic() + 10
+        elif action in ("resetKeys", "disableKey") and self.state in ("idle", "error"):
+            self._cancel_capture()
+            if action == "resetKeys":
+                self._save_shortcuts({k: DEFAULTS[k] for k in ("ptt_key", "toggle_hotkey", "generate_hotkey")})
+            elif key in ("toggle", "generate"):
+                self._save_shortcuts({key + "_hotkey": ""})
+        elif action == "cancelCapture":
+            self._cancel_capture()
+        elif action == "answer" and event["serial"] == self._question_serial:
+            self._answer(event["choice"])
+        elif action == "closed":
+            self._resolve_clarify()
+        elif action == "access":
+            pane = {"mic": "Privacy_Microphone", "keys": "Privacy_ListenEvent",
+                    "access": "Privacy_Accessibility"}[key]
+            if key == "access":
+                permissions.prompt_accessibility()
+            if key == "keys":
+                permissions.request_input_monitoring()
+            subprocess.Popen(["open", f"x-apple.systempreferences:com.apple.preference.security?{pane}"])
+        elif action == "checkConnection":
+            options = probe_options(self.config, "llm", {})
+            threading.Thread(target=self._check_connection, args=(self.llm, options), daemon=True).start()
+        elif action == "editModel" and key in ("llm", "asr"):
+            self.ui.send("modelDraft", editor_snapshot(self.config, key))
+        elif action in ("probeModel", "saveModel") and key in ("llm", "asr"):
+            self._model_edit(event)
+
+    def _offer_undo(self, scope, old, count):
+        self._removal_id += 1
+        self._last_removal = (time.monotonic() + 10, scope, old)
+        self.ui.send("removal", {"id": self._removal_id, "count": count})
+
+    def _model_edit(self, event):
+        kind = event["key"]
+        reply = {"id": event["id"], "models": []}
+        probe = event["action"] == "probeModel"
         try:
-            self.menu_history.clear()
-        except AttributeError:
-            return  # submenu not materialized yet; retry on next dirty tick
-        entries = self.history.recent(10)
-        if not entries:
-            empty = rumps.MenuItem(tr("menu_history_empty"))
-            empty.set_callback(None)
-            self.menu_history.add(empty)
-        for e in entries:
-            ts = datetime.datetime.fromtimestamp(e["ts"]).strftime("%H:%M")
-            label = e["formatted"].replace("\n", " ")[:40] or "…"
-            item = rumps.MenuItem(f"{ts}  {label}", callback=self._reinsert)
-            item._entry_text = e["formatted"]
-            self.menu_history.add(item)
-        self.menu_history.add(rumps.separator)
-        self.menu_history.add(rumps.MenuItem(tr("menu_copy_last"),
-                                             callback=self._copy_last))
-        self.menu_history.add(rumps.MenuItem(tr("menu_clear_history"),
-                                             callback=self._clear_history))
+            changes = validated_settings(self.config, kind, event["fields"], probe=probe)
+            if probe:
+                args = probe_options(self.config, kind, changes)
+                threading.Thread(target=self._probe_model, args=(args, reply), daemon=True).start()
+                return
+            if self.state not in ("idle", "error"):
+                raise SettingError("busy")
+            self.config.update(changes)
+            if kind == "llm":
+                self.llm = self._build_router()
+                self.ui.send("connection", "unknown")
+            else:
+                self.asr = self._build_asr_router(local=self.asr.local)
+                self._asr_fallback = False
+            self._preferences()
+            reply["status"] = "saved"
+        except SettingError as exc:
+            reply["status"] = str(exc)
+        except OSError:
+            reply["status"] = "storage"
+        self.ui.send("modelReply", reply)
 
-    # ------------------------------------------------------------ recording
+    def _probe_model(self, options, reply):
+        status, models = discover_models(*options)
+        self._updates.put(("modelReply", dict(reply, status=status, models=models)))
+
+    def _check_connection(self, router, options):
+        status, _ = discover_models(*options)
+        if status not in ("online", "missing", "unauthorized", "catalog"):
+            status = "offline"
+        self._updates.put(("checked", (router, status)))
+
+    def _model_status(self, error=None):
+        if error is None:
+            self._updates.put(("connection", "online"))
+            return
+        if "token limit" in str(error):
+            return tr("studio_too_long")
+        self._updates.put(("connection", "offline"))
+        return tr("studio_no_ai")
+
+    def _login(self):
+        try:
+            launchagent.toggle()
+        except Exception as exc:
+            self._notify(tr("menu_login"), str(exc))
+        finally:
+            self._updates.put(("prefs", None))
+
+    def _control(self, action, mode="dictate"):
+        self._controls.put((action, mode))
+
+    def _control_loop(self):
+        while True:
+            action, mode = self._controls.get()
+            pool = NSAutoreleasePool.alloc().init()
+            try:
+                if action == "upgrade" and self.state == "recording":
+                    self._recording_mode_changed(mode)
+                elif action == "discard" and self.state == "recording":
+                    self.recorder.stop()
+                    self.state, self.state_msg = "idle", tr("status_ready")
+                elif action == "stop" or (action == "toggle" and self.state == "recording"):
+                    self._end_recording(self._session_mode)
+                elif action in ("start", "studio", "toggle") and self.state in ("idle", "error"):
+                    pid = frontmost_pid()
+                    self._target_pid = pid
+                    self._local_session = action == "studio" or pid == os.getpid()
+                    self._begin_recording(mode)
+            except Exception as exc:
+                self.state, self.state_msg = "error", str(exc)
+            finally:
+                del pool
+
     def _begin_recording(self, mode: str = "dictate"):
         if self.state in ("recording", "clarifying"):
             return
@@ -384,9 +408,9 @@ class WhisperFlowApp(rumps.App):
             play("start", self.config.get("sounds"))
         except Exception as exc:
             self.state = "error"
-            self.state_msg = f"{tr('notify_mic_title')}: {exc}"
+            log("audio", f"capture failed: {exc}")
             play("error", self.config.get("sounds"))
-            _notify(tr("notify_mic_title"), tr("notify_mic_body"))
+            self.state_msg = tr("notify_mic_body")
 
     def _end_recording(self, mode: str = "dictate"):
         if self.state != "recording":
@@ -396,6 +420,7 @@ class WhisperFlowApp(rumps.App):
         if duration_seconds(audio) < 0.3:
             self.state = "idle"
             self.state_msg = tr("status_too_short")
+            self._updates.put(("toast", {"text": self.state_msg, "icon": "waveform"}))
             return
         self.state = "transcribing"
         self.state_msg = tr("status_transcribing")
@@ -413,21 +438,10 @@ class WhisperFlowApp(rumps.App):
         self.state_msg = tr("status_recording_gen" if mode == "generate"
                             else "status_recording")
 
-    def _toggle_recording(self):
-        # The hands-free hotkey and the menu item always dictate.
-        if self.state == "recording":
-            self._end_recording("dictate")
-        else:
-            self._begin_recording("dictate")
-
-    def _menu_toggle(self, _):
-        self._toggle_recording()
-
-    # ------------------------------------------------------------ pipeline
     def _preload(self):
         try:
             self.asr.ensure_loaded(
-                progress_cb=lambda m: setattr(self, "state_msg", m))
+                progress_cb=lambda _: setattr(self, "state_msg", tr("status_loading_model")))
             self.state = "idle"
             self.state_msg = tr("status_ready")
             log("model", f"{self.asr.engine_name} loaded; app ready")
@@ -435,13 +449,15 @@ class WhisperFlowApp(rumps.App):
             self.state = "error"
             self.state_msg = f"{tr('notify_model_fail')}: {exc}"
             log("model", f"load FAILED: {exc}")
-            _notify(tr("notify_model_fail"), str(exc))
 
     def _work_loop(self):
         while True:
             kind, payload = self._jobs.get()
+            pool = NSAutoreleasePool.alloc().init()
             try:
-                if kind == "transcribe":
+                if kind == "insert":
+                    self._reinsert(*payload)
+                elif kind == "transcribe":
                     self._process_audio(payload)
                 elif kind == "generate":
                     self._process_generation(payload)
@@ -449,9 +465,11 @@ class WhisperFlowApp(rumps.App):
                 self.state = "error"
                 self.state_msg = f"{tr('notify_pipeline_err')}: {exc}"
                 play("error", self.config.get("sounds"))
-                _notify(tr("notify_pipeline_err"), str(exc))
+            finally:
+                del pool
 
     def _process_audio(self, audio):
+        output_language = self.config.get("output_language")
         wav = save_wav(audio, paths.AUDIO_TMP)
         log("audio", f"{duration_seconds(audio):.1f}s captured")
         raw = self.asr.transcribe(wav, self.config.get("language"),
@@ -462,13 +480,16 @@ class WhisperFlowApp(rumps.App):
         if not raw.strip():
             self.state = "idle"
             self.state_msg = tr("status_heard_nothing")
+            self._updates.put(("toast", {"text": self.state_msg, "icon": "waveform"}))
             return
 
         text = apply_dictionary(raw, self.config.get("dictionary"))
         parsed = parse_voice_commands(text)
 
         if parsed.scratch:
-            if self._last_inserted and self._last_insert_path in ("paste", "type"):
+            if (not self._local_session and self._last_inserted
+                    and self._last_insert_path in ("paste", "type")
+                    and self._last_target == self._target_pid == frontmost_pid()):
                 delete_chars(len(self._last_inserted))
                 self.state_msg = tr("status_scratched")
             else:
@@ -477,12 +498,34 @@ class WhisperFlowApp(rumps.App):
             self.state = "idle"
             return
 
-        app_name = frontmost_app_name()  # recorded in history only
+        app_name = "WhisperFlow" if self._local_session else frontmost_app_name()  # recorded in history only
         profile = self.config.get("profile")
 
         formatted = parsed.text
         hk = self.config.get("traditional_hk")
-        if should_use_llm(self.config.get("llm_enabled"), parsed.text):
+        if output_language != "auto" and parsed.text:
+            self.state = "formatting"
+            self.state_msg = tr("status_translating",
+                                language=tr(f"output_language_{output_language}"))
+            vocab = self._vocab_list()
+            base = apply_phonetic_hotwords(
+                quick_clean(parsed.text, vocab=vocab, hk=False), vocab)
+            try:
+                formatted = self.llm.translate(base, output_language,
+                                                profile=profile, vocab=vocab)
+                self._model_status()
+                log("route", f"translation ({output_language}, {self.llm.model})")
+            except LLMUnavailable as exc:
+                self.history.add(raw, parsed.text, app_name,
+                                 f"{profile} (translation failed)")
+                self._updates.put(("dirty", None))
+                self.state = "error"
+                self.state_msg = tr("status_translation_failed")
+                log("route", f"translation failed — {exc}")
+                play("error", self.config.get("sounds"))
+                self._model_status(exc)
+                return
+        elif should_use_llm(self.config.get("llm_enabled"), parsed.text):
             self.state = "formatting"
             self.state_msg = f"{tr('status_formatting')} ({profile})…"
             try:
@@ -508,13 +551,15 @@ class WhisperFlowApp(rumps.App):
                     if hk:
                         formatted = to_hk(formatted)
                     log("route", f"llm rewrite ({profile}, {self.llm.model})")
+                self._model_status()
             except LLMUnavailable as exc:
                 formatted = apply_phonetic_hotwords(
                     quick_clean(parsed.text, vocab=self._vocab_list(), hk=hk),
                     self._vocab_list())
                 log("route", f"quick_clean + hotwords fallback — {exc}")
-                self.state_msg = tr("status_llm_off_raw", err=exc)
-                _notify(tr("notify_llm_unavailable_title"), str(exc))
+                explanation = self._model_status(exc)
+                notice = explanation if explanation == tr("studio_too_long") else tr("studio_offline")
+                self._updates.put(("toast", {"text": notice, "icon": "exclamationmark.circle.fill"}))
         elif parsed.text:
             # LLM toggled off: deterministic cleanup + hot-word recovery so
             # 繁體/spacing and known-term homophones still get fixed offline.
@@ -523,6 +568,9 @@ class WhisperFlowApp(rumps.App):
                 self._vocab_list())
             log("route", "quick_clean + hotwords (LLM disabled)")
 
+        if output_language != "auto" and "allcaps" in parsed.actions:
+            formatted = formatted.upper()
+
         # Structured's punctuation IS its structure — stripping it would
         # destroy the headings and numbered lists, so the toggle is Verbatim-only.
         if (not self.config.get("punctuation") and formatted
@@ -530,25 +578,9 @@ class WhisperFlowApp(rumps.App):
             formatted = strip_punctuation(formatted)
 
         if formatted:
-            path = insert(formatted, copy_only=self.config.get("copy_only"),
-                          **self._typing_opts())
-            log("insert", f"path={path} text={formatted[:60]!r}")
-            if parsed.press_enter and path in ("paste", "type"):
-                press_enter()
-            self._last_inserted = formatted
-            self._last_insert_path = path
-            self._last_formatted = formatted
-            self.history.add(raw, formatted, app_name, profile)
-            self._history_dirty = True
-            shown = formatted.replace("\n", " ")[:48]
-            if path == "clipboard-no-perm":
-                self.state_msg = tr("status_copied_no_perm")
-                _notify(tr("notify_copied_title"), tr("notify_copied_body"))
-            else:
-                self.state_msg = f"{tr('status_inserted_via')} ({path}): {shown}"
+            self._deliver(raw, formatted, app_name, profile, parsed.press_enter)
         play("done", self.config.get("sounds"))
-        if self.state != "error":
-            self.state = "idle"
+        self.state = "idle"
 
     def _process_generation(self, audio):
         """Content-generation pipeline: ASR captures the REQUEST, the LLM
@@ -558,6 +590,7 @@ class WhisperFlowApp(rumps.App):
         the LLM there is nothing to paste, so a failure reports and inserts
         NOTHING rather than pasting the user's own request into their app.
         """
+        output_language = self.config.get("output_language")
         wav = save_wav(audio, paths.AUDIO_TMP)
         log("audio", f"{duration_seconds(audio):.1f}s captured (generate)")
         raw = self.asr.transcribe(wav, self.config.get("language"),
@@ -567,6 +600,7 @@ class WhisperFlowApp(rumps.App):
         if not raw.strip():
             self.state = "idle"
             self.state_msg = tr("status_heard_nothing")
+            self._updates.put(("toast", {"text": self.state_msg, "icon": "waveform"}))
             return
 
         request = parse_voice_commands(
@@ -574,14 +608,16 @@ class WhisperFlowApp(rumps.App):
         if not request:
             self.state = "idle"
             self.state_msg = tr("status_heard_nothing")
+            self._updates.put(("toast", {"text": self.state_msg, "icon": "waveform"}))
             return
 
-        app_name = frontmost_app_name()
+        app_name = "WhisperFlow" if self._local_session else frontmost_app_name()
         vocab = self._vocab_list()
         self.state = "generating"
         self.state_msg = tr("status_generating")
         try:
-            questions = self.llm.plan_generation(request, vocab=vocab)
+            questions = self.llm.plan_generation(request, vocab=vocab,
+                                                 output_language=output_language)
             answers = []
             if questions:
                 answers = self._ask_clarify(questions)
@@ -594,12 +630,12 @@ class WhisperFlowApp(rumps.App):
                 self.state = "generating"
                 self.state_msg = tr("status_generating")
             out = self.llm.generate(request, questions=questions,
-                                    answers=answers, vocab=vocab)
+                                    answers=answers, vocab=vocab,
+                                    output_language=output_language)
         except LLMUnavailable as exc:
+            self.state_msg = self._model_status(exc)
             self.state = "error"
-            self.state_msg = tr("status_gen_failed", err=exc)
             play("error", self.config.get("sounds"))
-            _notify(tr("notify_llm_unavailable_title"), str(exc))
             return
 
         # NOT an unconditional to_hk(): traditional_hk exists because ASR
@@ -607,7 +643,7 @@ class WhisperFlowApp(rumps.App):
         # would silently overrule the user when they ask for simplified.
         # Convert only when they actually named a script, because the model
         # does not reliably honour that instruction on its own.
-        script = requested_script(answers)
+        script = requested_script(answers) if output_language == "auto" else None
         if script == "simplified":
             out = to_simplified(out)
         elif script == "traditional":
@@ -618,149 +654,156 @@ class WhisperFlowApp(rumps.App):
             play("error", self.config.get("sounds"))
             return
 
-        path = insert(out, copy_only=self.config.get("copy_only"),
-                      **self._typing_opts())
-        log("insert", f"path={path} generated={out[:60]!r}")
-        self._last_inserted = out
-        self._last_insert_path = path
-        self._last_formatted = out
-        self.history.add(request, out, app_name, "Generate")
-        self._history_dirty = True
-        shown = out.replace("\n", " ")[:48]
-        if path == "clipboard-no-perm":
-            self.state_msg = tr("status_copied_no_perm")
-            _notify(tr("notify_copied_title"), tr("notify_copied_body"))
-        else:
-            self.state_msg = f"{tr('status_inserted_via')} ({path}): {shown}"
+        self._model_status()
+        self._deliver(request, out, app_name, "Generate")
         play("done", self.config.get("sounds"))
-        if self.state != "error":
-            self.state = "idle"
+        self.state = "idle"
+
+    def _deliver(self, raw, text, app_name, profile, send=False):
+        # A studio recording is a draft. In an external app, a focus change
+        # during inference must never type the result into an unrelated window.
+        copy = self.config.get("copy_only")
+        if self._local_session and not copy:
+            path = "studio"
+        elif copy or self._target_pid is None or frontmost_pid() != self._target_pid:
+            copy_to_clipboard(text)
+            path = "clipboard"
+        else:
+            path = insert(text, **self._typing_opts())
+        if send and path in ("paste", "type") and frontmost_pid() == self._target_pid:
+            press_enter()
+        log("insert", f"path={path} chars={len(text)}")
+        self._last_inserted, self._last_insert_path = text, path
+        self._last_target = self._target_pid
+        row_id = self.history.add(raw, text, app_name, profile)
+        self._updates.put(("dirty", None))
+        if self._local_session:
+            row = self.history.get(row_id)
+            if row:
+                self._updates.put(("result", row))
+        if path in ("clipboard-no-perm", "clipboard"):
+            self._updates.put(("toast", {"text": tr("notify_copied_title"), "icon": "doc.on.doc"}))
+        self.state_msg = tr("status_ready")
+
+    def _reinsert(self, text, pid):
+        if pid != frontmost_pid() or pid == os.getpid() or self.config.get("copy_only"):
+            copy_to_clipboard(text)
+            path = "clipboard"
+        else:
+            path = insert(text, **self._typing_opts())
+        if path not in ("paste", "type"):
+            self._updates.put(("toast", {"text": tr("notify_copied_title"), "icon": "doc.on.doc"}))
 
     def _ask_clarify(self, questions):
-        """Worker thread: put the questions on screen and wait for answers.
-
-        Returns the answers given so far — Esc ("skipped") and a timeout both
-        still generate, because the spoken request is worth writing from
-        either way. None means the panel itself failed. Blocking
-        here is safe and intended — this is the worker thread, so the AppKit
-        main thread keeps rendering the HUD and the menu throughout.
-        """
         req = ClarifyRequest(questions)
         self.state = "clarifying"
         self.state_msg = tr("status_clarifying")
-        self._clarify_req = req              # publish before flagging, so the
-        self._clarify_dirty = True           # reader never sees a stale slot
-        # Backstop in case the main-thread timer has died: the worker must
-        # never block forever, whatever happens to the UI.
-        if not req.done.wait(CLARIFY_TIMEOUT * len(questions) + 10.0):
-            req.resolve("timeout")
-        log("generate", f"clarify {req.state}: {req.answers}")
-        if req.state == "cancelled":
-            return None
-        return req.answers
+        self._updates.put(("clarify", req))
+        if not req.done.wait(CLARIFY_TIMEOUT * len(questions) + 10):
+            # A stalled main loop cannot guarantee that the panel lost focus.
+            req.resolve("cancelled")
+        return None if req.state == "cancelled" else req.answers
 
-    # ------------------------------------------------------------- clarify
     def _show_clarify(self, req):
-        """Main thread: display the current question."""
-        if req is None or req.done.is_set():
-            return
-        q = req.questions[req.index]
+        self.hotkeys.set_suppressed(True)
+        self._question_serial += 1
         req.state = "shown"
         req.extend_deadline()
-        # The panel takes the keyboard, so stop holds/toggles firing beneath it.
-        self.hotkeys.set_suppressed(True)
+        q = req.questions[req.index]
         try:
-            # Drop the pill instantly: the card is born at its exact rect and
-            # grows out of it, so the two must not animate against each other.
-            self.overlay.snap_closed()
-            self.clarify.show(q["question"], q["options"],
-                              tr("clarify_hint"), tr("clarify_other"))
-        except Exception as exc:
-            log("clarify", f"panel show failed: {exc!r}")
+            self.ui.send("question", {"serial": self._question_serial, "index": req.index + 1,
+                                      "count": len(req.questions), "question": q["question"],
+                                      "options": q["options"]})
+        except Exception:
             self._finish_clarify(req, "cancelled")
 
-    def _poll_clarify(self):
-        """Main thread, ~30 Hz. Never blocks."""
-        pending = self._clarify_pending
-        if pending is not None:
-            # Wait out the closing animation before letting the worker paste.
-            if self.clarify.is_visible():
-                return
-            self._clarify_pending = None
-            req, state, answers = pending
-            self.hotkeys.set_suppressed(False)
-            req.resolve(state, answers)
-            return
+    def _answer(self, choice):
         req = self._clarify_req
-        if req is None or req.done.is_set():
-            return
-        try:
-            choice = self.clarify.take_choice()
-        except Exception as exc:
-            log("clarify", f"poll failed: {exc!r}")
-            self._finish_clarify(req, "cancelled")
-            return
-        if choice is None:
-            if req.expired():
-                # Timing out is not a cancel either: generate with what we
-                # have rather than throwing the user's dictation away.
-                self._finish_clarify(req, "timeout", req.answers)
+        if not req or req.done.is_set():
             return
         if choice == "skip":
-            # Esc means "stop asking and just write it" — the request is still
-            # worth generating from, so this is the timeout path, not a cancel.
-            self._finish_clarify(req, "skipped", req.answers)
+            self._finish_clarify(req, "skipped")
             return
         if choice.startswith("opt:"):
-            answer = req.questions[req.index]["options"][int(choice[4:])]
+            index = int(choice[4:])
+            options = req.questions[req.index]["options"]
+            if not 0 <= index < len(options):
+                return
+            answer = options[index]
+        elif choice.startswith("other:") and choice[6:].strip():
+            answer = choice[6:].strip()
         else:
-            answer = choice.split(":", 1)[1]
+            return
         req.answers.append(answer)
         req.index += 1
-        if req.index >= len(req.questions):
-            self._finish_clarify(req, "answered", req.answers)
+        if req.index == len(req.questions):
+            self._finish_clarify(req, "answered")
         else:
             self._show_clarify(req)
 
-    def _finish_clarify(self, req, state, answers=None):
-        """The one place a clarify round ends.
+    def _poll_clarify(self):
+        req = self._clarify_req
+        if req and (req.done.is_set() or req.expired()):
+            self._finish_clarify(req, "timeout")
 
-        The ordering is load-bearing: the card must be fully off screen before
-        the worker resumes, or the synthesized ⌘V would paste into our own
-        panel. So this only STARTS the close; _poll_clarify resolves the
-        request once the animation has finished.
-        """
+    def _finish_clarify(self, req, state):
         self._clarify_req = None
-        try:
-            self.clarify.begin_hide()
-        except Exception as exc:
-            log("clarify", f"hide failed: {exc!r}")
+        self._clarify_pending = (req, state)
+        self.ui.send("dismissQuestion")
+
+    def _resolve_clarify(self):
+        # Swift sends this acknowledgement only after NSPanel.orderOut.
+        if self._clarify_pending:
+            req, state = self._clarify_pending
+            self._clarify_pending = None
             self.hotkeys.set_suppressed(False)
-            req.resolve(state, answers)
+            req.resolve(state, req.answers)
+
+    def _cancel_capture(self):
+        if self._capture_session:
+            self.hotkeys.cancel_capture()
+        self._capture_session = self._capture_kind = None
+
+    def _poll_capture(self):
+        session = self._capture_session
+        if session is None:
             return
-        self._clarify_pending = (req, state, answers)
+        if session.state == "waiting":
+            if time.monotonic() > self._capture_deadline:
+                self._cancel_capture()
+            return
+        kind = self._capture_kind
+        self._cancel_capture()
+        if session.state != "done":
+            return
+        result = session.result
+        changes = {("ptt_key" if kind == "ptt" else kind + "_hotkey"): result}
+        if kind == "ptt":
+            changes["generate_hotkey"] = retarget_hold(
+                self.config.get("generate_hotkey"), self.config.get("ptt_key"), result)
+        if self._save_shortcuts(changes):
+            shown = pretty_key(result) if kind == "ptt" else pretty_combo(result)
+            self._toast(tr("cap_saved", key=shown))
 
-    # ------------------------------------------------------------ callbacks
-    def _set_profile(self, sender):
-        self.config.set("profile", sender._profile_key)
-        self._sync_checkmarks()
+    def _save_shortcuts(self, changes):
+        values = [changes.get(k, self.config.get(k))
+                  for k in ("ptt_key", "toggle_hotkey", "generate_hotkey")]
+        try:
+            validate_shortcuts(*values)
+            self.config.update(changes)
+            self.hotkeys.update(*values)
+        except ValueError:
+            self._toast(tr("studio_key_conflict"))
+            return False
+        except OSError:
+            self._toast(tr("studio_save_failed"))
+            return False
+        self._preferences()
+        return True
 
-    def _set_language(self, sender):
-        self.config.set("language", sender._lang_code)
-        self._sync_checkmarks()
-
-    def _set_engine(self, sender):
-        self.config.set("asr_engine", sender._engine_code)
-        self.asr.set_engine(sender._engine_code)
-        if sender._engine_code == "sensevoice":
-            self.menu_engine.title = tr("menu_engine")  # clear any fallback tag
-        self._sync_checkmarks()
-        # Warm the newly selected engine off the main thread.
-        threading.Thread(target=self._preload, daemon=True).start()
-
-    def _build_asr_router(self):
+    def _build_asr_router(self, local=None):
         c = self.config
-        local = SenseVoiceEngine()
+        local = local or SenseVoiceEngine()
         remote = RemoteQwenASRBackend(
             c.get("qwen_asr_url"), c.get("qwen_asr_model"),
             connect_timeout=c.get("qwen_asr_connect_timeout"),
@@ -778,20 +821,9 @@ class WhisperFlowApp(rumps.App):
         )
 
     def _on_asr_switch(self, event, engine):
-        """ASRRouter callback (worker thread) — defer all UI to the timer."""
-        self._asr_switch_note = (event, engine)
-        self._asr_switch_dirty = True
-
-    def _apply_asr_switch(self, event, engine):
-        """Main-thread: reflect an ASR breaker trip / reconnect in menu + notice."""
-        if event == "fallback":
-            self.menu_engine.title = tr("menu_engine") + tr("engine_fallback_tag")
-            self.state_msg = tr("status_asr_fallback")
-            _notify(tr("notify_asr_fallback_title"), tr("notify_asr_fallback_body"))
-        else:  # reconnected
-            self.menu_engine.title = tr("menu_engine")
-            self.state_msg = tr("status_asr_reconnected")
-            _notify(tr("notify_asr_reconnect_title"), tr("notify_asr_reconnect_body"))
+        self._asr_fallback = event == "fallback"
+        key = "fallback" if self._asr_fallback else "reconnect"
+        self._notify(tr(f"notify_asr_{key}_title"), tr(f"notify_asr_{key}_body"))
 
     def _build_router(self):
         c = self.config
@@ -803,257 +835,28 @@ class WhisperFlowApp(rumps.App):
             api_key=(os.environ.get("WHISPERFLOW_VLLM_API_KEY")
                      or c.get("vllm_api_key")),
             reasoning_effort=c.get("vllm_reasoning_effort"),
+            max_tokens=c.get("vllm_max_tokens"),
         )
         return LLMRouter(
             local=None, remote=remote,
             backend="remote",
             threshold=c.get("fallback_threshold"),
             cooldown=c.get("fallback_cooldown"),
-            notify=self._on_llm_switch,
         )
-
-    def _set_backend(self, sender):
-        self.config.set("llm_backend", sender._backend_code)
-        self.llm.set_backend(sender._backend_code)
-        if sender._backend_code in ("remote", "local"):
-            self.menu_model.title = tr("menu_model")  # clear any fallback tag
-        self._sync_checkmarks()
-
-    def _on_llm_switch(self, event, model):
-        """LLMRouter callback (worker thread) — defer all UI to the timer."""
-        self._llm_switch_note = (event, model)
-        self._llm_switch_dirty = True
-
-    def _apply_llm_switch(self, event, model):
-        """Main-thread: reflect a breaker trip / reconnect in menu + notice."""
-        if event == "fallback":
-            self.menu_model.title = tr("menu_model") + tr("model_fallback_tag")
-            self.state_msg = tr("status_llm_fallback", model=model)
-            _notify(tr("notify_llm_fallback_title"),
-                    tr("notify_llm_fallback_body", model=model))
-        else:  # reconnected
-            self.menu_model.title = tr("menu_model")
-            self.state_msg = tr("status_llm_reconnected", model=model)
-            _notify(tr("notify_llm_reconnect_title"),
-                    tr("notify_llm_reconnect_body", model=model))
-
-    def _set_ui_lang(self, sender):
-        self.config.set("ui_language", sender._ui_lang)
-        self._sync_checkmarks()
-        rumps.alert(APP_NAME, tr("dlg_restart_lang"))
-
-    def _toggle_llm(self, _):
-        self.config.set("llm_enabled", not self.config.get("llm_enabled"))
-        self._sync_checkmarks()
 
     def _typing_opts(self) -> dict:
         """Typewriter arguments for insert(), straight from the config."""
         return {"typing": bool(self.config.get("typing_effect")),
                 "cps": float(self.config.get("typing_cps"))}
 
-    def _toggle_copy_only(self, _):
-        self.config.set("copy_only", not self.config.get("copy_only"))
-        self._sync_checkmarks()
-
-    def _toggle_typing(self, _):
-        self.config.set("typing_effect", not self.config.get("typing_effect"))
-        self._sync_checkmarks()
-
-    def _toggle_punct(self, _):
-        self.config.set("punctuation", not self.config.get("punctuation"))
-        self._sync_checkmarks()
-
-    def _toggle_sounds(self, _):
-        self.config.set("sounds", not self.config.get("sounds"))
-        self._sync_checkmarks()
-
-    def _toggle_login(self, _):
-        launchagent.toggle()
-        self._sync_checkmarks()
-
-    def _reinsert(self, sender):
-        insert(sender._entry_text, copy_only=self.config.get("copy_only"),
-               **self._typing_opts())
-        self.state_msg = tr("status_reinserted")
-
-    def _copy_last(self, _):
-        entries = self.history.recent(1)
-        if entries:
-            copy_to_clipboard(entries[0]["formatted"])
-            self.state_msg = tr("status_copied_last")
-
-    def _clear_history(self, _):
-        self.history.clear()
-        self._history_dirty = True
-
-    # ------------------------------------------------------------ settings
-    def _set_ptt(self, _):
-        self._start_capture("ptt")
-
-    def _set_toggle_hotkey(self, _):
-        self._start_capture("toggle")
-
-    def _start_capture(self, kind: str):
-        """Open the capture HUD and arm the one-shot key recorder."""
-        self._capture_kind = kind
-        self._capture_session = self.hotkeys.begin_capture(kind)
-        self._capture_deadline = time.time() + 10.0
-        self._capture_flash_until = 0.0
-        title = tr("cap_title_ptt" if kind == "ptt" else "cap_title_toggle")
-        prompt = tr("cap_prompt" if kind == "ptt" else "cap_prompt_combo")
-        log("capture", f"begin kind={kind}")
-        try:
-            self.keycap.show(title, prompt)
-        except Exception as exc:
-            log("capture", f"panel show failed: {exc!r}")
-
-    def _poll_capture(self):
-        """Advance the capture flow; runs on the main thread (rumps timer)."""
-        if self._capture_flash_until:
-            if time.time() > self._capture_flash_until:
-                self._capture_flash_until = 0.0
-                self.keycap.hide()
-            return
-        session = self._capture_session
-        if session is None:
-            return
-        if session.state == "waiting":
-            if time.time() > self._capture_deadline:
-                log("capture", "deadline expired — no key captured")
-                self.hotkeys.cancel_capture()
-                self._capture_session = None
-                self.keycap.hide()
-            return
-        self._capture_session = None
-        if session.state == "cancelled":
-            self.keycap.hide()
-            return
-        result = session.result
-        # Apply the binding + show the "Saved" flash defensively: if any of this
-        # raises, the auto-hide MUST still arm below, or the capture panel stays
-        # on screen forever (the "pressed a key, no response" symptom).
-        try:
-            if self._capture_kind == "ptt":
-                # Keep the generation combo pointing at the PTT key when it
-                # moves, or it would fire from a key that is no longer PTT.
-                gen = retarget_hold(self.config.get("generate_hotkey"),
-                                    self.config.get("ptt_key"), result)
-                self.hotkeys.update(result, self.config.get("toggle_hotkey"), gen)
-                self.config.set("ptt_key", result)
-                self.config.set("generate_hotkey", gen)
-                shown = pretty_key(result)
-            else:
-                self.hotkeys.update(self.config.get("ptt_key"), result,
-                                    self.config.get("generate_hotkey"))
-                self.config.set("toggle_hotkey", result)
-                shown = pretty_combo(result)
-            self.keycap.show_result(tr("cap_saved", key=shown))
-        except Exception as exc:
-            log("capture", f"apply/show_result failed: {exc!r}")
-        self._capture_flash_until = time.time() + 1.2
-        log("capture", f"applied {self._capture_kind}={result!r}")
-
-    # ------------------------------------------------------------ vocabulary
     def _vocab_list(self) -> list:
         return vocab_terms(self.config.get("dictionary"),
                            self.config.get("hotwords"))
 
-    def _rebuild_vocab_menu(self):
-        try:
-            self.menu_vocab.clear()
-        except AttributeError:
-            return  # submenu not materialized yet; retry on next dirty tick
-        pairs = self.config.get("dictionary") or []
-        terms = self.config.get("hotwords") or []
-        if not pairs and not terms:
-            empty = rumps.MenuItem(tr("vocab_empty"))
-            empty.set_callback(None)
-            self.menu_vocab.add(empty)
-        for i, entry in enumerate(pairs):
-            item = rumps.MenuItem(f"{entry.get('from')} → {entry.get('to')}",
-                                  callback=self._vocab_delete)
-            item._vocab_ref = ("pair", i)
-            self.menu_vocab.add(item)
-        for i, term in enumerate(terms):
-            item = rumps.MenuItem(str(term), callback=self._vocab_delete)
-            item._vocab_ref = ("term", i)
-            self.menu_vocab.add(item)
-        self.menu_vocab.add(rumps.separator)
-        self.menu_vocab.add(rumps.MenuItem(tr("vocab_add"),
-                                           callback=self._vocab_add))
-
-    def _vocab_add(self, _):
-        resp = rumps.Window(
-            tr("dlg_vocab_prompt"), APP_NAME, default_text="",
-            dimensions=(320, 24),
-        ).run()
-        if not resp.clicked:
-            return
-        parsed = parse_vocab_entry(resp.text)
-        if parsed is None:
-            rumps.alert(APP_NAME, tr("dlg_vocab_invalid"))
-            return
-        if parsed[0] == "pair":
-            entries = list(self.config.get("dictionary") or [])
-            entries.append({"from": parsed[1], "to": parsed[2]})
-            self.config.set("dictionary", entries)
-        else:
-            terms = list(self.config.get("hotwords") or [])
-            if parsed[1] not in terms:
-                terms.append(parsed[1])
-            self.config.set("hotwords", terms)
-        self._vocab_dirty = True
-
-    def _vocab_delete(self, sender):
-        kind, idx = sender._vocab_ref
-        if not rumps.alert(APP_NAME, tr("dlg_vocab_delete", item=sender.title),
-                           ok=None, cancel=True):
-            return
-        key = "dictionary" if kind == "pair" else "hotwords"
-        entries = list(self.config.get(key) or [])
-        if 0 <= idx < len(entries):
-            entries.pop(idx)
-            self.config.set(key, entries)
-        self._vocab_dirty = True
-
-    def _open_config(self, _):
-        subprocess.run(["open", paths.APP_SUPPORT], check=False)
-
-    # ------------------------------------------------------------ onboarding
-    def _run_onboarding_once(self, timer):
-        timer.stop()
-        self._show_onboarding(None)
-        self.config.set("onboarded", True)
-
-    def _show_onboarding(self, _):
-        # Trigger the system prompts so this process appears in the
-        # permission lists, then show the live status.
-        permissions.prompt_accessibility()
-        permissions.request_input_monitoring()
-        s = permissions.summary()
-        mark = lambda ok: "✅" if ok else "❌"
-        body = tr("perm_summary", im=mark(s["input_monitoring"]),
-                  ax=mark(s["accessibility"]))
-        if not s["accessibility"]:
-            body += tr("perm_warning")
-        body += tr("onboard_body", ptt=self.config.get("ptt_key"),
-                   toggle=self.config.get("toggle_hotkey"))
-        rumps.alert(tr("onboard_title", app=APP_NAME), body)
-        for pane in ("Privacy_Microphone", "Privacy_Accessibility",
-                     "Privacy_ListenEvent"):
-            subprocess.run(
-                ["open", f"x-apple.systempreferences:com.apple.preference.security?{pane}"],
-                check=False,
-            )
-
-    def _quit(self, _):
-        self.hotkeys.stop()
-        rumps.quit_application()
-
 
 def main():
-    # NOTE: do NOT call setActivationPolicy_ before rumps runs — on this
-    # macOS it prevents the NSStatusItem from ever being created (verified
-    # empirically: 0 windows vs 8). Dock-icon suppression comes from the
-    # app bundle's LSUIElement instead, which spawned children inherit.
-    WhisperFlowApp().run()
+    app = WhisperFlowApp()
+    try:
+        NSApplication.sharedApplication().run()
+    finally:
+        app.hotkeys.stop()

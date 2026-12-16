@@ -1,7 +1,8 @@
 # Remote Qwen3-ASR primary ASR backend with local SenseVoice fallback — Design
 
 Date: 2026-07-08
-Status: Approved (design), ready for implementation
+Status: Historical design. Local SenseVoice is now the default.
+See [the current specification](../../../SPEC.md) for the optional remote route.
 
 ## 1. Context & motivation
 
@@ -221,7 +222,7 @@ default. Timeout/URL/model are advanced knobs (config.json); the menu only toggl
 - Remote raises `ASRUnavailable` on its own failures; router serves SenseVoice.
 - SenseVoice failure propagates → existing `_process_audio` error path (raw/notice).
 - Never blocks the AppKit main thread (transcription already runs on a worker).
-- No mocks / stubs / placeholders in product code (SPEC Principle 0 / CLAUDE.md).
+- No mocks / stubs / placeholders in product code (`SPEC.md` §0).
 
 ## 11. Testing
 
@@ -267,7 +268,7 @@ default. Timeout/URL/model are advanced knobs (config.json); the menu only toggl
 - `tests/test_breaker.py`, `tests/test_asr_router.py`,
   `tests/test_qwen_asr_backend.py` — new.
 - `scripts/itest_qwen_asr_live.py` — new.
-- `SPEC.md` (§1 tech stack) + `CLAUDE.md` — one-line note that the ASR layer is
+- `SPEC.md` (§1 tech stack) — one-line note that the ASR layer is
   remote-primary (vLLM Qwen3-ASR) with local SenseVoice fallback + shared breaker.
 
 ## 13. Acceptance criteria
@@ -305,7 +306,7 @@ default. Timeout/URL/model are advanced knobs (config.json); the menu only toggl
 - **Test-first** for `breaker.py`, `ASRRouter`, and `RemoteQwenASRBackend` parsing.
 - **Completeness (anti-laziness).** Implement the entire §12 scope and AC1–AC8; do
   not deliver ~80% and list the rest as TODO. Stop early only on a genuine blocker.
-- **Conventions.** CLAUDE.md: no mocks in product code, never run ASR on the AppKit
+- **Conventions.** No mocks in product code, never run ASR on the AppKit
   main thread, degrade never crash, all settings via `config.Config`.
 
 Every completion claim needs fresh verification pasted in the transcript:

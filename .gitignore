@@ -16,3 +16,11 @@ config.json
 *.key
 *.p12
 *.pfx
+
+# Local deployment notes and speech data
+.private/
+*.sqlite3*
+*.log
+*.wav
+*.aiff
+*.m4a

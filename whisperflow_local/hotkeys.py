@@ -174,6 +174,17 @@ def _keys_equal(a, b) -> bool:
     return va is not None and va == vb
 
 
+def validate_shortcuts(ptt_name, toggle_spec, generate_spec):
+    """Prevent one physical gesture from both starting and toggling a session."""
+    ptt = resolve_key(ptt_name)
+    write_mods, write = parse_hold_combo(generate_spec)
+    toggle_mods, toggle = parse_combo(toggle_spec)
+    if (_keys_equal(ptt, write) and not write_mods) or _keys_equal(ptt, toggle):
+        raise ValueError("conflicting dictation shortcut")
+    if _keys_equal(toggle, write) and write_mods <= toggle_mods:
+        raise ValueError("conflicting generation shortcut")
+
+
 class CaptureSession:
     """One-shot key capture result, polled from the main thread.
 
@@ -182,7 +193,7 @@ class CaptureSession:
     """
 
     def __init__(self, kind: str):
-        self.kind = kind  # "ptt" | "toggle"
+        self.kind = kind  # "ptt" | "toggle" | "generate"
         self.state = "waiting"
         self.result = None
 
@@ -318,6 +329,10 @@ class HotkeyManager:
     def _on_release(self, key):
         mod = MODIFIER_MAP.get(key)
         with self._lock:
+            capture = self._capture
+            if capture and capture.kind == "generate" and capture.result:
+                capture.state = "done"
+                self._capture = None
             if mod:
                 self._modifier_keys_held.discard(key)
                 self._mods_held = {MODIFIER_MAP[k] for k in self._modifier_keys_held}
@@ -438,6 +453,17 @@ class HotkeyManager:
                 capture.result = name
                 capture.state = "done"
                 self._capture = None
+        elif capture.kind == "generate":
+            # Preserve the trigger even when Shift arrives after dictation's
+            # key. Playback upgrades an active hold in this order too.
+            ptt = self._holds["dictate"][1]
+            if mod and ptt in self._modifier_keys_held:
+                key = ptt
+            name = key_name(key)
+            if name:
+                if name in MOD_ORDER:
+                    name += "_l"
+                capture.result = combo_string(context_mods(self._mods_held, key), name)
         else:  # toggle: bare modifiers accumulate, non-modifier finalizes
             if mod:
                 return
@@ -464,7 +490,7 @@ class HotkeyManager:
 
     # -- capture mode ------------------------------------------------------
     def begin_capture(self, kind: str) -> CaptureSession:
-        """Start one-shot capture ('ptt' or 'toggle'); suppresses normal
+        """Start one-shot capture ('ptt', 'generate' or 'toggle'); suppresses normal
         dispatch until done/cancelled. Poll session.state from a timer."""
         with self._lock:
             if self._capture is not None:

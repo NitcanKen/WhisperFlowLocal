@@ -12,6 +12,10 @@ REPO="$(pwd)"
 PY="$REPO/.venv/bin/python"
 [ -x "$PY" ] || { echo "venv missing — run: python3.11 -m venv .venv && .venv/bin/pip install -r requirements.txt"; exit 1; }
 
+scripts/build_ui.sh
+# The launcher opens its output log before Python can create this directory.
+mkdir -p "$HOME/Library/Application Support/WhisperFlow-Local"
+
 APP="$HOME/Applications/WhisperFlow-Local.app"
 ICON_SRC="${1:-}"
 ICNS="$REPO/scripts/AppIcon.icns"
@@ -47,11 +51,11 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>1.2.0</string>
     <key>CFBundleVersion</key><string>1.2.0</string>
-    <key>LSMinimumSystemVersion</key><string>12.0</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
 $ICON_KEYS
     <key>NSMicrophoneUsageDescription</key>
-    <string>WhisperFlow-Local records your voice locally to transcribe it. Audio never leaves this Mac.</string>
+    <string>WhisperFlow records audio for dictation and writing. Remote recognition uses your configured server.</string>
 </dict>
 </plist>
 PLIST

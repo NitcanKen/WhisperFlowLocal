@@ -239,6 +239,7 @@ class RemoteQwenASRBackend:
         try:
             resp = requests.post(
                 f"{self.base_url}/audio/transcriptions",
+                allow_redirects=False,
                 files={"file": ("audio.wav", audio, "audio/wav")},
                 data=self._form_data(language, context),
                 headers=self._auth_headers(),
@@ -253,11 +254,11 @@ class RemoteQwenASRBackend:
 
     def ping(self) -> bool:
         try:
-            requests.get(
+            response = requests.get(
                 f"{self.base_url}/models", headers=self._auth_headers(),
-                timeout=self.connect_timeout + 2,
-            ).raise_for_status()
-            return True
+                timeout=self.connect_timeout + 2, allow_redirects=False,
+            )
+            return response.status_code == 200
         except requests.RequestException:
             return False
 

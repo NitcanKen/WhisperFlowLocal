@@ -1,35 +1,31 @@
-"""Entrypoint: python -m whisperflow_local [--selftest]
-
---selftest constructs the menu-bar app (menu, config, history DB) without
-entering the GUI run loop or loading the ASR model, prints the menu tree,
-and exits 0. Used by CI-style checks; normal runs take no arguments.
-"""
+"""Launch the live checkout with its macOS application identity."""
 import os
+from pathlib import Path
+import subprocess
 import sys
-
-if "--selftest" in sys.argv:
-    os.environ["WFL_SELFTEST"] = "1"
-
-from .app import WhisperFlowApp, main  # noqa: E402
+import tempfile
 
 
-def selftest() -> int:
-    app = WhisperFlowApp()
-    print(f"app title: {app.title!r}")
-    print("menu items:")
-    for key in app.menu.keys():
-        print(f"  - {key}")
-        try:
-            subkeys = list(app.menu[key].keys())
-        except Exception:
-            subkeys = []
-        for sk in subkeys:
-            print(f"      · {sk}")
-    print("selftest OK: rumps app constructed with full menu")
-    return 0
+def run():
+    if not getattr(sys, "frozen", False) and "--studio-host" not in sys.argv:
+        # Set the executable identity before AppKit registers with LaunchServices.
+        # Keep the existing launcher's PID tree and Python environment.
+        root = Path(__file__).resolve().parents[1]
+        subprocess.run([str(root / "scripts/build_ui.sh")], cwd=root, check=True)
+        os.execv(root / "build/WhisperFlow", [
+            sys.executable, "-m", "whisperflow_local", "--studio-host", *sys.argv[1:],
+        ])
+    if "--selftest" in sys.argv:
+        # paths.py resolves HOME at import time, before config or history opens.
+        with tempfile.TemporaryDirectory(prefix="whisperflow-selftest-") as home:
+            os.environ["HOME"] = home
+            from .app import WhisperFlowApp
+            WhisperFlowApp(testing=True)
+            print("selftest OK: SwiftUI studio, preferences, history and native bridge")
+        return
+    from .app import main
+    main()
 
 
 if __name__ == "__main__":
-    if os.environ.get("WFL_SELFTEST"):
-        sys.exit(selftest())
-    main()
+    run()

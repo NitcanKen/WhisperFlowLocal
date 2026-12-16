@@ -12,3 +12,10 @@ def frontmost_app_name() -> str:
         return str(app.localizedName() or "")
     except Exception:
         return ""
+
+
+def frontmost_pid() -> int | None:
+    """Check identity again before sending input. App names are not unique."""
+    from AppKit import NSWorkspace
+    app = NSWorkspace.sharedWorkspace().frontmostApplication()
+    return int(app.processIdentifier()) if app is not None else None
